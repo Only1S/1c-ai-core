@@ -1,18 +1,9 @@
-"""Общий вывод проверок и гейтов ядра на Python (замена прежнего tools/lib/common.ps1, ADR-0002).
+"""Общий вывод проверок и гейтов ядра: маркеры [ OK ], [WARN], [FAIL], [SKIP] и итог «== Итог: FAIL=n  WARN=m  пропущено k ==».
+Код выхода — 0 или 1, а не число ошибок (mod 256 не съест FAIL); пропущенный обязательный тест — [FAIL].
 
-Контракт вердикт-маркеров — единый для всех проверок:
-    [ OK ]  — проверка пройдена (ровно так: пробел-OK-пробел)
-    [WARN]  — не ошибка, но требует внимания (счётчик)
-    [FAIL]  — ошибка гейта (счётчик; со --strict → код выхода 1)
-    [SKIP]  — тест не прогнан (нет программы, платформы, стенда): отдельный счётчик, это НЕ проход; обязательный
-              тест, который пропущен, — [FAIL] (волна 2 п.2.11: пропуск не считается зелёным там, где тест обязателен)
-Прочие статусные маркеры отчётов ([DRY-RUN], [ОТКАТ] и т. п.) вердиктами не являются. Итог — строка
-«== Итог: FAIL=n  WARN=m  пропущено k ==». Код выхода нормализован: 0 или 1, а не число ошибок (mod 256 не съест FAIL).
-
-Использование:
-    sys.path.insert(0, os.path.join(<корень>, 'tools', 'lib')); from gate import Gate, core_root, plugin_data, run
     g = Gate(); g.ok('…'); g.warn('…'); g.bad('…'); g.skip('…', required=False); g.info('…'); g.summary(); g.exit(strict)
 """
+
 import os
 import re
 import subprocess
@@ -72,38 +63,79 @@ def core_root(script_file):
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(script_file))))
 
 
-# Заведомо двоичные типы для чтения истории git. Всё остальное гейты читают с --text: файл в UTF-16 (его пишет оператор >
-# в Windows PowerShell 5.1) git считает двоичным и без --text не показывает. Эти типы — без --text: в .exe и .jar законно
-# лежат строки вроде BEGIN PRIVATE KEY, а текстовый файл с таким расширением git всё равно покажет.
-BINARY_TYPES = ('exe', 'dll', 'so', 'jar', 'class', 'pyc', 'epf', 'erf', 'cf', 'cfe', 'cfu', 'dt', 'bin', 'bak', '1cd',
-                'zip', '7z', 'gz', 'tar', 'rar', 'png', 'jpg', 'jpeg', 'gif', 'bmp', 'ico', 'webp', 'ttf', 'woff', 'woff2',
-                'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'sqlite', 'db')
+# Читаются без --text: в .exe и .jar законно лежит BEGIN PRIVATE KEY; прочее — с --text, иначе UTF-16 git скрывает.
+BINARY_TYPES = (
+    'exe',
+    'dll',
+    'so',
+    'jar',
+    'class',
+    'pyc',
+    'epf',
+    'erf',
+    'cf',
+    'cfe',
+    'cfu',
+    'dt',
+    'bin',
+    'bak',
+    '1cd',
+    'zip',
+    '7z',
+    'gz',
+    'tar',
+    'rar',
+    'png',
+    'jpg',
+    'jpeg',
+    'gif',
+    'bmp',
+    'ico',
+    'webp',
+    'ttf',
+    'woff',
+    'woff2',
+    'pdf',
+    'doc',
+    'docx',
+    'xls',
+    'xlsx',
+    'ppt',
+    'pptx',
+    'sqlite',
+    'db',
+)
 
 
 def history_pathspecs():
-    """(пути для чтения с --text, заведомо двоичные пути): вместе — вся история, каждый файл ровно один раз.
-    С путями git упрощает историю и теряет отброшенные слиянием ветки — звать вместе с --full-history."""
+    """(пути с --text, двоичные пути) — вся история по разу; звать с --full-history, иначе git теряет ветки слияний."""
     only = [':(glob,icase)**/*.' + t for t in BINARY_TYPES]
     return ['.'] + [':(exclude,glob,icase)**/*.' + t for t in BINARY_TYPES], only
 
 
 def plugin_data():
     """Папка данных плагина: переменная плагина, иначе стандартная папка в профиле пользователя."""
-    return os.environ.get('CLAUDE_PLUGIN_DATA') or os.path.join(os.path.expanduser('~'), '.claude', 'plugins', 'data', 'ones-core-ones-core')
+    return os.environ.get('CLAUDE_PLUGIN_DATA') or os.path.join(
+        os.path.expanduser('~'), '.claude', 'plugins', 'data', 'ones-core-ones-core'
+    )
 
 
-BOMS = ((b'\xff\xfe\x00\x00', 'utf-32-le'), (b'\x00\x00\xfe\xff', 'utf-32-be'), (b'\xef\xbb\xbf', 'utf-8'),
-        (b'\xff\xfe', 'utf-16-le'), (b'\xfe\xff', 'utf-16-be'))
+BOMS = (
+    (b'\xff\xfe\x00\x00', 'utf-32-le'),
+    (b'\x00\x00\xfe\xff', 'utf-32-be'),
+    (b'\xef\xbb\xbf', 'utf-8'),
+    (b'\xff\xfe', 'utf-16-le'),
+    (b'\xfe\xff', 'utf-16-be'),
+)
 
 
 def read_text(path):
-    """Текст файла: кодировка — по BOM (UTF-8, UTF-16, UTF-32, как .NET ReadAllText), без BOM — UTF-8.
-    UTF-16 с BOM — то, что по умолчанию пишут '>' и Out-File в Windows PowerShell 5.1."""
+    """Текст файла: кодировка по BOM (UTF-8, UTF-16, UTF-32, как .NET ReadAllText), без BOM — UTF-8."""
     with open(path, 'rb') as f:
         raw = f.read()
     for bom, enc in BOMS:
         if raw.startswith(bom):
-            return raw[len(bom):].decode(enc, errors='replace')
+            return raw[len(bom) :].decode(enc, errors='replace')
     return raw.decode('utf-8', errors='replace')
 
 
@@ -119,4 +151,5 @@ def run(cmd, cwd=None, timeout=600, env=None, input_bytes=None):
             return b.decode('utf-8')
         except UnicodeDecodeError:
             return b.decode('cp866', 'replace')
+
     return r.returncode, dec(r.stdout), dec(r.stderr)

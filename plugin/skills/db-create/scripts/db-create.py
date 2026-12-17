@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# db-create v1.21 — Create 1C information base
+# db-create v1.28 — Create 1C information base
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -87,12 +87,18 @@ def same_path(a, b):
         return False
 
 
+def _expand_path_ref(path):
+    """%ИМЯ% в пути базы — значение из окружения (правка ядра: реестр без имени профиля); переменной нет — как есть."""
+    return re.sub(r'%([A-Za-z_][\w()]*)%', lambda m: os.environ.get(m.group(1), m.group(0)), path)
+
+
 def resolve_infobase_path(path):
     """Относительный путь к базе — от корня проекта (каталог .v8-project.json, вверх от рабочего
     каталога), как configSrc; без файла проекта — от рабочего каталога. Платформе уходит только
     абсолютный: ibcmd считает относительный --db-path от каталога --data, а он у навыков временный."""
     if not path:
         return path
+    path = _expand_path_ref(path)   # патч ядра: %ИМЯ% из окружения
     # Абсолютный на Windows — только с диском и разделителем или UNC, как в PS-порте; «\\x» берёт
     # диск базового каталога (os.path.join); «C:x» отклоняет ещё clean_path. На POSIX — os.path.isabs.
     absolute = re.match(r"^([A-Za-z]:[\\/]|[\\/]{2})", path) if os.name == "nt" else os.path.isabs(path)
@@ -144,7 +150,7 @@ def find_project_database(args):
     except Exception:
         return None
     for db in proj.get("databases") or []:
-        if args.InfoBasePath and db.get("path") and same_path(os.path.join(os.path.dirname(pf), db["path"]), args.InfoBasePath):
+        if args.InfoBasePath and db.get("path") and same_path(os.path.join(os.path.dirname(pf), _expand_path_ref(db["path"])), args.InfoBasePath):
             return db
         if args.InfoBaseServer and args.InfoBaseRef and db.get("server") and db.get("ref"):
             if (db["server"].lower() == args.InfoBaseServer.lower()
@@ -206,8 +212,8 @@ IBCMD_OWNED_KEYS = [
     "--import", "--export", "--apply", "--force", "--create-database",
     "--user", "--password",
 ]
-V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP"]
-IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd"]
+V8_SECRET_KEYS = ["/P", "/UC", "/WSP", "/AWSP", "/N"]
+IBCMD_SECRET_KEYS = ["--password", "--token", "--db-pwd", "--user"]
 
 
 def arg_key_match(token, key):
@@ -234,6 +240,9 @@ def project_extra_args(name):
                     data = json.load(f)
                 v = data.get(name)
                 if v:
+                    # Строка вместо массива — один аргумент, как у PS (@($x)), а не список символов
+                    if not isinstance(v, list):
+                        v = [v]
                     return [str(x) for x in v]
             except Exception:
                 pass
@@ -516,6 +525,17 @@ def quote_if_needed(token):
     return token
 
 
+def quote_text(value):
+    """Free text (user, password, comment, label, list name) framed in quotes for the 1cv8
+    command line. A lone quote inside the value ends it, and the rest is dropped silently
+    (замер 2026-11-14: «-comment» хранилища сохраняется до кавычки, exit 0); 1C reads a
+    doubled quote as one, «\\"» не понимает. On POSIX too: 1cv8 parses quotes inside each
+    argv element the same way (замер на darwin, 8.3.27), so the quote is doubled on every OS;
+    there run_v8 strips only the framing pair and leaves the doubled quote inside."""
+    value = str(value)    # a registry value may be a JSON number
+    return '"%s"' % value.replace('"', '""')
+
+
 def run_v8(v8path, arguments):
     """Run 1cv8 in batch mode and capture its console output.
 
@@ -579,8 +599,10 @@ def main():
     parser.add_argument("-InfoBaseServer", default="")
     parser.add_argument("-InfoBaseRef", default="")
     parser.add_argument("-UseTemplate", default="")
-    parser.add_argument("-AddToList", action="store_true")
-    parser.add_argument("-ListName", default="")
+    parser.add_argument("-AddToList", action="store_true",
+                        help="Add the base to the 1C base list (1cv8 only)")
+    parser.add_argument("-ListName", default="",
+                        help="Name in the 1C base list (1cv8 only; implies -AddToList)")
     parser.add_argument("-AdditionalV8Arguments", nargs="*", default=[],
                         help="Extra 1cv8 arguments, e.g. /UseHwLicenses+")
     parser.add_argument("-AdditionalIbcmdArguments", nargs="*", default=[],
@@ -627,16 +649,18 @@ def main():
 
     # --- ibcmd branch (file infobase only) ---
     if engine == "ibcmd":
+        if args.AddToList or args.ListName:
+            print("[WARN] -AddToList/-ListName are not supported by ibcmd — the base will not be added to the 1C base list.")
         arguments = ["infobase", "create", f"--db-path={args.InfoBasePath}", "--create-database"]
         if args.UseTemplate:
             if os.path.splitext(args.UseTemplate)[1].lower() == ".dt":
                 arguments.append(f"--restore={args.UseTemplate}")
             else:
-                arguments.extend([f"--load={args.UseTemplate}", "--apply"])
+                arguments.extend([f"--load={args.UseTemplate}", "--apply", "--force"])
         ib_data = tempfile.mkdtemp(prefix="ibcmd_data_")
         atexit.register(shutil.rmtree, ib_data, ignore_errors=True)
         arguments.append(f"--data={ib_data}")
-        arguments.extend(quote_if_needed(a) for a in extra_args)
+        arguments.extend(extra_args)
         print(f"Running: ibcmd {' '.join(format_args_for_display(arguments, engine))}")
         result = run_ibcmd([v8path] + arguments, warn_no_user=False)
         exit_code = result.returncode
@@ -675,9 +699,9 @@ def main():
             arguments.extend(["/UseTemplate", f'"{args.UseTemplate}"'])
 
         # --- Add to list ---
-        if args.AddToList:
+        if args.AddToList or args.ListName:
             if args.ListName:
-                arguments.extend(["/AddToList", f'"{args.ListName}"'])
+                arguments.extend(["/AddToList", quote_text(args.ListName)])
             else:
                 arguments.append("/AddToList")
 

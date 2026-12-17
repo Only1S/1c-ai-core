@@ -1,14 +1,68 @@
 #!/usr/bin/env python3
-# skd-compile v1.139 — Compile 1C DCS from JSON
+# skd-compile v1.149 — Compile 1C DCS from JSON
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 import argparse
 import json
 import os
 import re
 import sys
+import unicodedata
 import uuid
 
 from lxml import etree
+
+# --- Булевы флаги DSL: прощающий ввод ---
+# Флаг строкой или числом — однозначная ошибка автора JSON: true|да|истина|1 / false|нет|ложь|0 (без
+# регистра; 1/0 — и числом) приводим к bool молча. Иное — ошибка без записи: молчаливое «false» из «yes»
+# хуже отказа. Без общего читателя порты расходились: PS (-eq) принимал "false", py (is) — нет.
+def to_dsl_bool(value, key, default):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        t = value.strip().lower()
+        if t in ('true', 'да', 'истина', '1'):
+            return True
+        if t in ('false', 'нет', 'ложь', '0'):
+            return False
+    elif isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+    shown = f'"{value}"' if isinstance(value, str) else f"{value}"
+    print(f"[ERROR] {key} = {shown}: expected true or false", file=sys.stderr)
+    sys.exit(1)
+
+
+def is_nm_token(value):
+    """xs:NMTOKEN в границах, одинаковых для портов: Unicode-буквы/цифры (L*, Nd) и . - _ :
+    (XML NameChar шире — комбинирующие знаки и U+203F; их не принимаем сознательно)."""
+    if not value:
+        return False
+    for ch in value:
+        if ord(ch) > 0xFFFF:
+            return False
+        if ch in '._:-':
+            continue
+        cat = unicodedata.category(ch)
+        if cat[0] == 'L' or cat == 'Nd':
+            continue
+        return False
+    return True
+
+
+def get_dsl_bool(obj, keys, default):
+    """Первый найденный ключ из keys (синонимы, без регистра) → to_dsl_bool; не dict / нет ключа → default."""
+    if not isinstance(obj, dict):
+        return default
+    for k in keys:
+        for actual in obj:
+            if isinstance(actual, str) and actual.lower() == k.lower():
+                return to_dsl_bool(obj[actual], k, default)
+    return default
+
 
 # Регистронезависимый ввод — паритет с PS1: в PowerShell имена параметров и [ValidateSet]
 # регистр не различают, в argparse совпадение точное.
@@ -541,6 +595,69 @@ def emit_value_type(lines, type_spec, indent):
     emit_single_value_type(lines, str(type_spec), indent)
 
 
+# Разбор примитивного типа DSL: Number / String / Date / DateTime / Time — с синонимами
+# (decimal, numeric, Число, Строка, Дата …), в любом регистре, с пробелами в скобках.
+# Тело общее у всех навыков-компиляторов (семья в check-inline-drift); умолчание для голого типа
+# зависит от места (хранимый реквизит — 10,0 и 10, СКД — без ограничения) и приходит аргументами.
+# Возврат: None — не примитив (ссылки, Boolean, …); {'error'} — база примитива узнана, а
+# параметры нет (вызывающий сообщает ошибку своим способом); иначе описание квалификаторов.
+def parse_primitive_type(type_str, def_digits, def_fraction, def_length):
+    m = re.match(r'^\s*([^\s(]+)\s*(\(.*)?$', type_str or '')
+    if not m:
+        return None
+    rest = m.group(2) or ''
+    kind = {
+        'number': 'Number', 'decimal': 'Number', 'numeric': 'Number', 'число': 'Number',
+        'string': 'String', 'строка': 'String',
+        'date': 'Date', 'дата': 'Date', 'datetime': 'DateTime', 'датавремя': 'DateTime',
+        'time': 'Time', 'время': 'Time',
+    }.get(m.group(1).lower())
+    if not kind:
+        return None
+    bad = {'error': (f"Invalid type '{type_str}'. Expected Number, Number(D), Number(D,F), Number(D,F,nonneg), "
+                     "String, String(N), String(N,fixed), Date, DateTime, Time")}
+    parts = []
+    if rest:
+        m2 = re.match(r'^\((.*)\)\s*$', rest)
+        if not m2:
+            return bad
+        parts = [p.strip().lower() for p in m2.group(1).split(',')]
+    if kind == 'Number':
+        sign = 'Any'
+        if parts and (parts[-1] == 'nonneg' or parts[-1] == 'any'):
+            if parts[-1] == 'nonneg':
+                sign = 'Nonnegative'
+            parts = parts[:-1]
+        if len(parts) > 2:
+            return bad
+        for p in parts:
+            if not re.match(r'^[0-9]{1,9}$', p):
+                return bad
+        d = int(parts[0]) if len(parts) >= 1 else def_digits
+        f = int(parts[1]) if len(parts) >= 2 else (0 if len(parts) == 1 else def_fraction)
+        # Дробная часть у числа без ограничения (0,F) платформа молча обнуляет — это ошибка ввода
+        if d > 38 or f > d:
+            return bad
+        return {'kind': 'Number', 'digits': d, 'fraction': f, 'sign': sign}
+    if kind == 'String':
+        allowed = 'Variable'
+        if len(parts) == 2:
+            if parts[1] == 'fixed' or parts[1] == 'fix':
+                allowed = 'Fixed'
+            elif parts[1] != 'variable':
+                return bad
+        if len(parts) > 2 or (len(parts) >= 1 and not re.match(r'^[0-9]{1,9}$', parts[0])):
+            return bad
+        length = int(parts[0]) if len(parts) >= 1 else def_length
+        # Фиксированную длину у неограниченной строки платформа молча снимает — это ошибка ввода
+        if allowed == 'Fixed' and length == 0:
+            return bad
+        return {'kind': 'String', 'length': length, 'allowed': allowed}
+    if parts:
+        return bad
+    return {'kind': 'Date', 'fractions': kind}
+
+
 def emit_single_value_type(lines, type_str, indent):
     if not type_str:
         return
@@ -549,53 +666,35 @@ def emit_single_value_type(lines, type_str, indent):
     type_str = resolve_type_str(type_str)
 
     # boolean
-    if type_str == 'boolean':
+    if type_str.lower() == 'boolean':
         lines.append(f'{indent}<v8:Type>xs:boolean</v8:Type>')
         return
 
-    # string, string(N), string(N,fix) — fix → AllowedLength=Fixed
-    m = re.match(r'^string(\((\d+)(,(fix|fixed))?\))?$', type_str)
-    if m:
-        length = m.group(2) if m.group(2) else '0'
-        al = 'Fixed' if m.group(4) else 'Variable'
-        lines.append(f'{indent}<v8:Type>xs:string</v8:Type>')
-        lines.append(f'{indent}<v8:StringQualifiers>')
-        lines.append(f'{indent}\t<v8:Length>{length}</v8:Length>')
-        lines.append(f'{indent}\t<v8:AllowedLength>{al}</v8:AllowedLength>')
-        lines.append(f'{indent}</v8:StringQualifiers>')
-        return
-
-    # decimal forms (defaults — bare decimal = money 10,2; decimal(N) = integer N,0):
-    #   decimal                       → 10,2,Any
-    #   decimal(N)                    → N,0,Any
-    #   decimal(N,nonneg)             → N,0,Nonnegative
-    #   decimal(N,M)                  → N,M,Any
-    #   decimal(N,M,nonneg)           → N,M,Nonnegative
-    m = re.match(r'^decimal(\((\d+)(,(\d+))?(,nonneg)?\))?$', type_str)
-    if m:
-        if not m.group(1):
-            digits, fraction, sign = '10', '2', 'Any'
+    # Примитивы: string / decimal / date / dateTime / time. Голый тип поля СКД — без ограничения
+    # (decimal 0,0, string 0): так пишет платформа, СКД разрядность не навязывает.
+    prim = parse_primitive_type(type_str, 0, 0, 0)
+    if prim:
+        if prim.get('error'):
+            print(prim['error'], file=sys.stderr)
+            sys.exit(1)
+        if prim['kind'] == 'String':
+            lines.append(f'{indent}<v8:Type>xs:string</v8:Type>')
+            lines.append(f'{indent}<v8:StringQualifiers>')
+            lines.append(f'{indent}\t<v8:Length>{prim["length"]}</v8:Length>')
+            lines.append(f'{indent}\t<v8:AllowedLength>{prim["allowed"]}</v8:AllowedLength>')
+            lines.append(f'{indent}</v8:StringQualifiers>')
+        elif prim['kind'] == 'Number':
+            lines.append(f'{indent}<v8:Type>xs:decimal</v8:Type>')
+            lines.append(f'{indent}<v8:NumberQualifiers>')
+            lines.append(f'{indent}\t<v8:Digits>{prim["digits"]}</v8:Digits>')
+            lines.append(f'{indent}\t<v8:FractionDigits>{prim["fraction"]}</v8:FractionDigits>')
+            lines.append(f'{indent}\t<v8:AllowedSign>{prim["sign"]}</v8:AllowedSign>')
+            lines.append(f'{indent}</v8:NumberQualifiers>')
         else:
-            digits = m.group(2)
-            fraction = m.group(4) if m.group(4) else '0'
-            sign = 'Nonnegative' if m.group(5) else 'Any'
-        lines.append(f'{indent}<v8:Type>xs:decimal</v8:Type>')
-        lines.append(f'{indent}<v8:NumberQualifiers>')
-        lines.append(f'{indent}\t<v8:Digits>{digits}</v8:Digits>')
-        lines.append(f'{indent}\t<v8:FractionDigits>{fraction}</v8:FractionDigits>')
-        lines.append(f'{indent}\t<v8:AllowedSign>{sign}</v8:AllowedSign>')
-        lines.append(f'{indent}</v8:NumberQualifiers>')
-        return
-
-    # date / dateTime / time — all use xs:dateTime, differ only in DateFractions
-    m = re.match(r'^(date|dateTime|time)$', type_str)
-    if m:
-        fractions_map = {'date': 'Date', 'dateTime': 'DateTime', 'time': 'Time'}
-        fractions = fractions_map[type_str]
-        lines.append(f'{indent}<v8:Type>xs:dateTime</v8:Type>')
-        lines.append(f'{indent}<v8:DateQualifiers>')
-        lines.append(f'{indent}\t<v8:DateFractions>{fractions}</v8:DateFractions>')
-        lines.append(f'{indent}</v8:DateQualifiers>')
+            lines.append(f'{indent}<v8:Type>xs:dateTime</v8:Type>')
+            lines.append(f'{indent}<v8:DateQualifiers>')
+            lines.append(f'{indent}\t<v8:DateFractions>{prim["fractions"]}</v8:DateFractions>')
+            lines.append(f'{indent}</v8:DateQualifiers>')
         return
 
     # StandardPeriod
@@ -655,6 +754,16 @@ def parse_field_shorthand(s):
         result['type'] = resolve_type_str(parts[1].strip())
     else:
         result['dataPath'] = s
+
+    # orderExpression-поля не относятся к <role>: expression/orderType/autoOrder
+    # в shorthand уходят в orderExpression, а не в roleExtras.
+    oe_keys = ('expression', 'orderType', 'autoOrder')
+    oe = {k: result['roleExtras'].pop(k) for k in oe_keys if k in result['roleExtras']}
+    if oe:
+        if 'expression' in oe:
+            result['orderExpression'] = oe
+        else:
+            print(f'[WARN] Field "{result["dataPath"]}": orderType/autoOrder ignored — orderExpression needs expression')
 
     result['field'] = result['dataPath']
     return result
@@ -1098,7 +1207,7 @@ def emit_input_parameters(lines, ip, indent):
     lines.append(f'{indent}<inputParameters>')
     for item in items:
         lines.append(f'{indent}\t<dcscor:item>')
-        if 'use' in item and item['use'] is False:
+        if 'use' in item and not get_dsl_bool(item, ['use'], True):
             lines.append(f'{indent}\t\t<dcscor:use>false</dcscor:use>')
         lines.append(f'{indent}\t\t<dcscor:parameter>{esc_xml_text(str(item.get("parameter", "")))}</dcscor:parameter>')
         if 'choiceParameters' in item:
@@ -1251,22 +1360,10 @@ def get_calc_restrict(cf):
     return get_object_restrict(cf)
 
 
-def _ps_eq_bool(val, target):
-    """PowerShell `$x -eq $true/$false`: сравнение задаёт левый операнд — строка как текст
-    без учёта регистра, число как число (1/0), прочее не равно."""
-    if isinstance(val, bool):
-        return val is target
-    if isinstance(val, str):
-        return val.lower() == ('true' if target else 'false')
-    if isinstance(val, (int, float)):
-        return val == (1 if target else 0)
-    return False
-
-
 def get_restrict_flag_names(restrict):
     obj = restrict['obj']
     if obj is not None:
-        return [str(xml_name) for xml_name, flag in obj.items() if _ps_eq_bool(flag, True)]
+        return [str(xml_name) for xml_name, flag in obj.items() if to_dsl_bool(flag, str(xml_name), False)]
     return resolve_restrict_flags(restrict['tokens'])
 
 
@@ -1363,7 +1460,7 @@ def emit_field(lines, field_def, indent):
         if field_def.get('inputParameters') is not None:
             f['inputParameters'] = field_def['inputParameters']
         # folder: true → DataSetFieldFolder
-        if field_def.get('folder') is True:
+        if get_dsl_bool(field_def, ['folder'], False):
             f['folder'] = True
 
     # DataSetFieldFolder — только dataPath + title
@@ -1396,22 +1493,32 @@ def emit_field(lines, field_def, indent):
         emit_restriction_flags(lines, resolve_restrict_flags(f['attrRestrict']), f'{indent}\t\t')
         lines.append(f'{indent}\t</attributeUseRestriction>')
 
-    # Role
+    # Role — дети в порядке XSD DataSetFieldRole, а не в порядке ввода DSL.
+    # Платформа переставляет так же (замер 8.3.24/8.3.27/8.5.1); имена вне XSD она отвергает.
+    ROLE_ORDER = ['periodNumber', 'periodType', 'dimension', 'parentDimension', 'account',
+                  'accountTypeExpression', 'balance', 'balanceGroupName', 'balanceType',
+                  'accountingBalanceType', 'accountField', 'ignoreNullValues', 'required',
+                  'dimensionAttribute', 'isMain']
     extras = f.get('roleExtras') or {}
     has_extras = len(extras) > 0
     if (f.get('roles') and len(f['roles']) > 0) or has_extras:
-        lines.append(f'{indent}\t<role>')
+        role_map = {}
         for role in f.get('roles', []):
             if role == 'period':
-                # @period — sugar для periodNumber=1 + periodType=Main; extras могут переопределить.
-                if 'periodNumber' not in extras:
-                    lines.append(f'{indent}\t\t<dcscom:periodNumber>1</dcscom:periodNumber>')
-                if 'periodType' not in extras:
-                    lines.append(f'{indent}\t\t<dcscom:periodType>Main</dcscom:periodType>')
+                # @period — sugar для periodNumber=1 + periodType=Main; extras переопределяют ниже.
+                role_map.setdefault('periodNumber', '1')
+                role_map.setdefault('periodType', 'Main')
             else:
-                lines.append(f'{indent}\t\t<dcscom:{role}>true</dcscom:{role}>')
+                role_map.setdefault(role, 'true')
         for k, v in extras.items():
-            lines.append(f'{indent}\t\t<dcscom:{k}>{esc_xml_text(str(v))}</dcscom:{k}>')
+            role_map[k] = str(v)
+        lines.append(f'{indent}\t<role>')
+        for k in ROLE_ORDER:
+            if k in role_map:
+                lines.append(f'{indent}\t\t<dcscom:{k}>{esc_xml_text(role_map[k])}</dcscom:{k}>')
+                del role_map[k]
+        for k, v in role_map.items():  # неизвестные имена — в конце, в порядке ввода
+            lines.append(f'{indent}\t\t<dcscom:{k}>{esc_xml_text(v)}</dcscom:{k}>')
         lines.append(f'{indent}\t</role>')
 
     # PresentationExpression — сразу после role, до orderExpression (порядок XSD DataSetFieldField)
@@ -1425,7 +1532,7 @@ def emit_field(lines, field_def, indent):
         for oe in oe_list:
             expr = str(oe.get('expression', ''))
             o_type = str(oe.get('orderType', 'Asc'))
-            auto = oe.get('autoOrder', False)
+            auto = get_dsl_bool(oe, ['autoOrder'], False)
             auto_str = 'true' if auto else 'false'
             lines.append(f'{indent}\t<orderExpression>')
             lines.append(f'{indent}\t\t<dcscom:expression>{esc_xml_text(expr)}</dcscom:expression>')
@@ -1493,9 +1600,9 @@ def emit_data_set(lines, ds, indent, default_source, tag_name='dataSet'):
     if ds_type == 'DataSetQuery':
         query_text = resolve_text_from_file(str(ds.get("query", "")), query_base_dir)
         lines.append(f'{indent}\t<query>{esc_xml_text(query_text)}</query>')
-        if ds.get('autoFillFields') is False:
+        if (not get_dsl_bool(ds, ['autoFillFields'], True)):
             lines.append(f'{indent}\t<autoFillFields>false</autoFillFields>')
-        if ds.get('useQueryGroupIfPossible') is False:
+        if (not get_dsl_bool(ds, ['useQueryGroupIfPossible'], True)):
             lines.append(f'{indent}\t<useQueryGroupIfPossible>false</useQueryGroupIfPossible>')
     elif ds_type == 'DataSetObject':
         lines.append(f'{indent}\t<objectName>{esc_xml_text(str(ds["objectName"]))}</objectName>')
@@ -1531,10 +1638,11 @@ def emit_data_set_links(lines, defn):
             lines.append(f'\t\t<parameter>{esc_xml_text(str(link["parameter"]))}</parameter>')
         if link.get('parameterListAllowed'):
             lines.append('\t\t<parameterListAllowed>true</parameterListAllowed>')
-        if link.get('startExpression') is not None:
-            lines.append(f'\t\t<startExpression>{esc_xml_text(str(link["startExpression"]))}</startExpression>')
+        # Порядок XSD DataSetLink: linkConditionExpression, затем startExpression
         if link.get('linkConditionExpression') is not None:
             lines.append(f'\t\t<linkConditionExpression>{esc_xml_text(str(link["linkConditionExpression"]))}</linkConditionExpression>')
+        if link.get('startExpression') is not None:
+            lines.append(f'\t\t<startExpression>{esc_xml_text(str(link["startExpression"]))}</startExpression>')
         lines.append('\t</dataSetLink>')
 
 
@@ -1652,7 +1760,28 @@ def is_data_param_list(v):
     return isinstance(v, (list, tuple)) and len(v) > 1
 
 
+# Вид значения для ветвлений эмиттеров значений (параметры, пустые значения): примитив любого
+# написания (Число(15,2), numeric, String(10)) → decimal / string / date / dateTime / time, прочее —
+# через синонимы навыка. Квалификаторы значению не нужны и отбрасываются.
+def get_value_kind_type(type_str):
+    if not type_str:
+        return type_str
+    prim = parse_primitive_type(type_str, 0, 0, 0)
+    if prim and not prim.get('error'):
+        if prim['kind'] == 'Number':
+            return 'decimal'
+        if prim['kind'] == 'String':
+            return 'string'
+        if prim['fractions'] == 'Date':
+            return 'date'
+        if prim['fractions'] == 'Time':
+            return 'time'
+        return 'dateTime'
+    return resolve_type_str(type_str)
+
+
 def emit_empty_value(lines, type_str, indent, tag_prefix='', value_list_allowed=False):
+    type_str = get_value_kind_type(type_str)
     if value_list_allowed:
         return
     t = type_str or ''
@@ -1682,6 +1811,7 @@ def emit_empty_value(lines, type_str, indent, tag_prefix='', value_list_allowed=
 
 
 def emit_param_value(lines, type_str, val, indent, value_list_allowed=False):
+    type_str = get_value_kind_type(type_str)
     if is_empty_value(val):
         emit_empty_value(lines, type_str, indent, '', value_list_allowed)
         return
@@ -1763,7 +1893,7 @@ def emit_single_param(lines, p, parsed):
         if is_empty_value(parsed.get('value')):
             if not vla:
                 lines.append('\t\t<value xsi:nil="true"/>')
-    elif parsed.get('nilValue') is True:
+    elif get_dsl_bool(parsed, ['nilValue'], False):
         # Принудительный xsi:nil даже когда тип известен (для bit-perfect round-trip).
         if not vla:
             lines.append('\t\t<value xsi:nil="true"/>')
@@ -1779,14 +1909,14 @@ def emit_single_param(lines, p, parsed):
         emit_param_value(lines, p_type, parsed.get('value'), '\t\t', vla)
 
     # Hidden implies useRestriction=true + availableAsField=false
-    if parsed.get('hidden') is True:
+    if get_dsl_bool(parsed, ['hidden'], False):
         parsed['availableAsField'] = False
         parsed['useRestriction'] = True
 
     # UseRestriction — платформа всегда эмитит этот тег у параметра (true/false)
     ur_emit = (
-        parsed.get('useRestriction') is True
-        or (p is not None and not isinstance(p, str) and p.get('useRestriction') is True)
+        get_dsl_bool(parsed, ['useRestriction'], False)
+        or (p is not None and not isinstance(p, str) and get_dsl_bool(p, ['useRestriction'], False))
     )
     lines.append(f'\t\t<useRestriction>{"true" if ur_emit else "false"}</useRestriction>')
 
@@ -1796,22 +1926,26 @@ def emit_single_param(lines, p, parsed):
     if parsed.get('hidden'):
         parsed['availableAsField'] = False
 
-    # AvailableAsField
-    if parsed.get('availableAsField') is False:
-        lines.append('\t\t<availableAsField>false</availableAsField>')
+    # AvailableValues — после expression, до valueListAllowed/availableAsField (порядок XSD Parameter)
+    if p is not None and not isinstance(p, str) and p.get('availableValues'):
+        for av in p['availableValues']:
+            emit_available_value(lines, av, '\t\t', parsed.get('type', ''), True)
 
     # ValueListAllowed
     if parsed.get('valueListAllowed'):
         lines.append('\t\t<valueListAllowed>true</valueListAllowed>')
 
-    # AvailableValues
-    if p is not None and not isinstance(p, str) and p.get('availableValues'):
-        for av in p['availableValues']:
-            emit_available_value(lines, av, '\t\t', parsed.get('type', ''), True)
+    # AvailableAsField
+    if (not get_dsl_bool(parsed, ['availableAsField'], True)):
+        lines.append('\t\t<availableAsField>false</availableAsField>')
+
+    # InputParameters на параметре (ФорматРедактирования и т.п.) — до denyIncompleteValues/use
+    if p is not None and not isinstance(p, str) and p.get('inputParameters'):
+        emit_input_parameters(lines, p['inputParameters'], '\t\t')
 
     # DenyIncompleteValues
-    deny = parsed.get('denyIncompleteValues') is True or (
-        p is not None and not isinstance(p, str) and p.get('denyIncompleteValues') is True)
+    deny = get_dsl_bool(parsed, ['denyIncompleteValues'], False) or (
+        p is not None and not isinstance(p, str) and get_dsl_bool(p, ['denyIncompleteValues'], False))
     if deny:
         lines.append('\t\t<denyIncompleteValues>true</denyIncompleteValues>')
 
@@ -1823,10 +1957,6 @@ def emit_single_param(lines, p, parsed):
         use_val = str(parsed['use'])
     if use_val:
         lines.append(f'\t\t<use>{esc_xml_text(use_val)}</use>')
-
-    # InputParameters на параметре (ФорматРедактирования и т.п.)
-    if p is not None and not isinstance(p, str) and p.get('inputParameters'):
-        emit_input_parameters(lines, p['inputParameters'], '\t\t')
 
     lines.append('\t</parameter>')
 
@@ -1860,15 +1990,15 @@ def emit_parameters(lines, defn):
             }
             if p.get('expression'):
                 parsed['expression'] = str(p['expression'])
-            if p.get('availableAsField') is False:
+            if (not get_dsl_bool(p, ['availableAsField'], True)):
                 parsed['availableAsField'] = False
-            if p.get('valueListAllowed') is True:
+            if get_dsl_bool(p, ['valueListAllowed'], False):
                 parsed['valueListAllowed'] = True
-            if p.get('hidden') is True:
+            if get_dsl_bool(p, ['hidden'], False):
                 parsed['hidden'] = True
-            if p.get('autoDates') is True:
+            if get_dsl_bool(p, ['autoDates'], False):
                 parsed['autoDates'] = True
-            if p.get('nilValue') is True:
+            if get_dsl_bool(p, ['nilValue'], False):
                 parsed['nilValue'] = True
 
         # @autoDates implies use=Always + denyIncompleteValues=true by default
@@ -2322,7 +2452,7 @@ def emit_group_templates(lines, defn):
 
 def emit_selection_item(lines, item, indent):
     if isinstance(item, str):
-        if item == 'Auto':
+        if item.lower() == 'auto':
             lines.append(f'{indent}<dcsset:item xsi:type="dcsset:SelectedItemAuto"/>')
         else:
             lines.append(f'{indent}<dcsset:item xsi:type="dcsset:SelectedItemField">')
@@ -2330,9 +2460,9 @@ def emit_selection_item(lines, item, indent):
             lines.append(f'{indent}</dcsset:item>')
         return
     # Object form: { auto: true, use: false } — отключённый Auto в selection
-    if item.get('auto') is True:
+    if get_dsl_bool(item, ['auto'], False):
         lines.append(f'{indent}<dcsset:item xsi:type="dcsset:SelectedItemAuto">')
-        if item.get('use') is False:
+        if (not get_dsl_bool(item, ['use'], True)):
             lines.append(f'{indent}\t<dcsset:use>false</dcsset:use>')
         lines.append(f'{indent}</dcsset:item>')
         return
@@ -2349,7 +2479,7 @@ def emit_selection_item(lines, item, indent):
         return
     # field with optional title / use=false / viewMode
     lines.append(f'{indent}<dcsset:item xsi:type="dcsset:SelectedItemField">')
-    if item.get('use') is False:
+    if (not get_dsl_bool(item, ['use'], True)):
         lines.append(f'{indent}\t<dcsset:use>false</dcsset:use>')
     lines.append(f'{indent}\t<dcsset:field>{esc_xml_text(str(item["field"]))}</dcsset:field>')
     if item.get('title'):
@@ -2389,7 +2519,7 @@ def emit_filter_item(lines, item, indent):
                 if isinstance(sub, str):
                     parsed = parse_filter_shorthand(sub)
                     sub = {'field': parsed['field'], 'op': parsed['op']}
-                    if parsed['use'] is False:
+                    if not get_dsl_bool(parsed, ['use'], True):
                         sub['use'] = False
                     if parsed.get('value') is not None:
                         sub['value'] = parsed['value']
@@ -2415,7 +2545,7 @@ def emit_filter_item(lines, item, indent):
     # FilterItemComparison
     lines.append(f'{indent}<dcsset:item xsi:type="dcsset:FilterItemComparison">')
 
-    if item.get('use') is False:
+    if (not get_dsl_bool(item, ['use'], True)):
         lines.append(f'{indent}\t<dcsset:use>false</dcsset:use>')
 
     lines.append(f'{indent}\t<dcsset:left xsi:type="dcscor:Field">{esc_xml_text(str(item["field"]))}</dcsset:left>')
@@ -2513,7 +2643,7 @@ def emit_filter(lines, items, indent, block_view_mode=None, block_user_setting_i
                 'field': parsed['field'],
                 'op': parsed['op'],
             }
-            if parsed['use'] is False:
+            if not get_dsl_bool(parsed, ['use'], True):
                 filter_obj['use'] = False
             if parsed.get('value') is not None:
                 filter_obj['value'] = parsed['value']
@@ -2570,7 +2700,7 @@ def emit_order(lines, items, indent, skip_auto=False, block_view_mode=None, bloc
             elif re.match(r'(?i)^asc$', d):
                 d = 'Asc'
             lines.append(f'{indent}\t<dcsset:item xsi:type="dcsset:OrderItemField">')
-            if item.get('use') is False:
+            if (not get_dsl_bool(item, ['use'], True)):
                 lines.append(f'{indent}\t\t<dcsset:use>false</dcsset:use>')
             lines.append(f'{indent}\t\t<dcsset:field>{esc_xml_text(str(item["field"]))}</dcsset:field>')
             lines.append(f'{indent}\t\t<dcsset:orderType>{d}</dcsset:orderType>')
@@ -2595,12 +2725,12 @@ def emit_appearance_value(lines, key, val, indent):
     inner_val = val
     nested_items = None
     if is_top_level_line:
-        if val.get('use') is False:
+        if (not get_dsl_bool(val, ['use'], True)):
             use_wrapper = True
         nested_items = val.get('items')
     elif isinstance(val, dict) and 'value' in val:
         inner_val = val['value']
-        if val.get('use') is False:
+        if (not get_dsl_bool(val, ['use'], True)):
             use_wrapper = True
         nested_items = val.get('items')
 
@@ -2673,7 +2803,7 @@ def emit_conditional_appearance(lines, items, indent, block_view_mode=None, bloc
     for ca in (items or []):
         lines.append(f'{indent}\t<dcsset:item>')
 
-        if ca.get('use') is False:
+        if (not get_dsl_bool(ca, ['use'], True)):
             lines.append(f'{indent}\t\t<dcsset:use>false</dcsset:use>')
 
         # Selection
@@ -2755,7 +2885,7 @@ def emit_output_parameters(lines, params, indent):
         wrap_items = None
         if isinstance(val, dict) and 'value' in val:
             wrap_vt = val.get('valueType')
-            if val.get('use') is False: use_false = True
+            if (not get_dsl_bool(val, ['use'], True)): use_false = True
             wrap_items = val.get('items')
             wrap_vm = val.get('viewMode')
             wrap_usid = val.get('userSettingID')
@@ -2807,7 +2937,7 @@ def emit_output_parameters(lines, params, indent):
                             sub_local_name = str(vt['name'])
                         else:
                             sub_vt = str(vt)
-                    if sub_wrap.get('use') is False:
+                    if (not get_dsl_bool(sub_wrap, ['use'], True)):
                         sub_use_false = True
                 lines.append(f'{indent}\t\t<dcscor:item xsi:type="dcsset:SettingsParameterValue">')
                 if sub_use_false:
@@ -2850,7 +2980,7 @@ def emit_data_parameters(lines, items, indent):
             }
             if parsed.get('value') is not None:
                 dp['value'] = parsed['value']
-            if parsed['use'] is False:
+            if not get_dsl_bool(parsed, ['use'], True):
                 dp['use'] = False
             if parsed.get('userSettingID'):
                 dp['userSettingID'] = parsed['userSettingID']
@@ -2859,13 +2989,13 @@ def emit_data_parameters(lines, items, indent):
 
         lines.append(f'{indent}\t<dcscor:item xsi:type="dcsset:SettingsParameterValue">')
 
-        if dp.get('use') is False:
+        if (not get_dsl_bool(dp, ['use'], True)):
             lines.append(f'{indent}\t\t<dcscor:use>false</dcscor:use>')
 
         lines.append(f'{indent}\t\t<dcscor:parameter>{esc_xml_text(str(dp["parameter"]))}</dcscor:parameter>')
 
         # Value
-        if dp.get('nilValue') is True:
+        if get_dsl_bool(dp, ['nilValue'], False):
             lines.append(f'{indent}\t\t<dcscor:value xsi:nil="true"/>')
         elif not is_data_param_list(dp.get('value')) and is_empty_value(dp.get('value')):
             emit_empty_value(lines, str(dp.get('valueType') or ''), f'{indent}\t\t', 'dcscor:', False)
@@ -2879,6 +3009,7 @@ def emit_data_parameters(lines, items, indent):
                 decl = next((ap for ap in _all_params if str(ap['name']).lower() == str(dp.get('parameter')).lower()), None)
                 if decl and isinstance(decl['type'], str) and decl['type'] and not re.search(r'\s', decl['type']):
                     vtype = decl['type']
+            vtype = get_value_kind_type(vtype)
             if is_standard_period_value(val):
                 emit_standard_period_value(lines, val, 'dcscor:value', f'{indent}\t\t')
             else:
@@ -3099,7 +3230,7 @@ def emit_structure_item(lines, item, indent, short_group=False):
         else:
             lines.append(f'{indent}<dcsset:item xsi:type="dcsset:StructureItemGroup">')
 
-        if item.get('use') is False:
+        if (not get_dsl_bool(item, ['use'], True)):
             lines.append(f'{indent}\t<dcsset:use>false</dcsset:use>')
 
         if item.get('name'):
@@ -3146,7 +3277,7 @@ def emit_structure_item(lines, item, indent, short_group=False):
         lines.append(f'{indent}<dcsset:item xsi:type="dcsset:StructureItemTable">')
 
         # use=false — отключённая таблица
-        if item.get('use') is False:
+        if (not get_dsl_bool(item, ['use'], True)):
             lines.append(f'{indent}\t<dcsset:use>false</dcsset:use>')
 
         if item.get('name'):
@@ -3173,7 +3304,9 @@ def emit_structure_item(lines, item, indent, short_group=False):
             emit_conditional_appearance(lines, item['conditionalAppearance'], f'{indent}\t')
         if item.get('outputParameters'):
             emit_output_parameters(lines, item['outputParameters'], f'{indent}\t')
-        # viewMode / userSettingID / userSettingPresentation / itemsViewMode на самой таблице
+        if item.get('itemsViewMode'):
+            print(f'[WARN] Structure item "{item.get("name", "")}": itemsViewMode is not allowed on a table and was ignored')
+        # viewMode / userSettingID / userSettingPresentation на самой таблице (itemsViewMode здесь XSD не разрешает)
         if item.get('viewMode'):
             lines.append(f'{indent}\t<dcsset:viewMode>{esc_xml_text(str(item["viewMode"]))}</dcsset:viewMode>')
         if item.get('userSettingID'):
@@ -3186,8 +3319,6 @@ def emit_structure_item(lines, item, indent, short_group=False):
             lines.append(f'{indent}\t<dcsset:columnsViewMode>{esc_xml_text(str(item["columnsViewMode"]))}</dcsset:columnsViewMode>')
         if item.get('rowsViewMode'):
             lines.append(f'{indent}\t<dcsset:rowsViewMode>{esc_xml_text(str(item["rowsViewMode"]))}</dcsset:rowsViewMode>')
-        if item.get('itemsViewMode'):
-            lines.append(f'{indent}\t<dcsset:itemsViewMode>{esc_xml_text(str(item["itemsViewMode"]))}</dcsset:itemsViewMode>')
 
         lines.append(f'{indent}</dcsset:item>')
 
@@ -3195,7 +3326,7 @@ def emit_structure_item(lines, item, indent, short_group=False):
         lines.append(f'{indent}<dcsset:item xsi:type="dcsset:StructureItemChart">')
 
         # use=false — отключённая диаграмма
-        if item.get('use') is False:
+        if (not get_dsl_bool(item, ['use'], True)):
             lines.append(f'{indent}\t<dcsset:use>false</dcsset:use>')
 
         if item.get('name'):
@@ -3227,7 +3358,9 @@ def emit_structure_item(lines, item, indent, short_group=False):
         if item.get('outputParameters'):
             emit_output_parameters(lines, item['outputParameters'], f'{indent}\t')
 
-        # viewMode / userSettingID / userSettingPresentation / itemsViewMode на самой диаграмме
+        if item.get('itemsViewMode'):
+            print(f'[WARN] Structure item "{item.get("name", "")}": itemsViewMode is not allowed on a chart and was ignored')
+        # viewMode / userSettingID / userSettingPresentation на самой диаграмме (itemsViewMode здесь XSD не разрешает)
         if item.get('viewMode'):
             lines.append(f'{indent}\t<dcsset:viewMode>{esc_xml_text(str(item["viewMode"]))}</dcsset:viewMode>')
         if item.get('userSettingID'):
@@ -3240,8 +3373,6 @@ def emit_structure_item(lines, item, indent, short_group=False):
             lines.append(f'{indent}\t<dcsset:pointsViewMode>{esc_xml_text(str(item["pointsViewMode"]))}</dcsset:pointsViewMode>')
         if item.get('seriesViewMode'):
             lines.append(f'{indent}\t<dcsset:seriesViewMode>{esc_xml_text(str(item["seriesViewMode"]))}</dcsset:seriesViewMode>')
-        if item.get('itemsViewMode'):
-            lines.append(f'{indent}\t<dcsset:itemsViewMode>{esc_xml_text(str(item["itemsViewMode"]))}</dcsset:itemsViewMode>')
 
         lines.append(f'{indent}</dcsset:item>')
 
@@ -3291,7 +3422,7 @@ def get_default_selection_fields(defn):
     folders = set()
     for ds in defn.get('dataSets') or []:
         for fd in get_dataset_declared_fields(ds):
-            if isinstance(fd, dict) and fd.get('folder') is True:
+            if isinstance(fd, dict) and get_dsl_bool(fd, ['folder'], False):
                 fp = _ps_str(fd.get('dataPath')) if fd.get('dataPath') else _ps_str(fd.get('field'))
                 if fp:
                     folders.add(fp.lower())
@@ -3322,7 +3453,7 @@ def get_default_selection_fields(defn):
             elif isinstance(fd, dict):
                 if has_field_flag(get_restrict_flag_names(get_field_restrict(fd))):
                     continue
-                if fd.get('folder') is True:
+                if get_dsl_bool(fd, ['folder'], False):
                     continue
                 add(_ps_str(fd.get('dataPath')) if fd.get('dataPath') else _ps_str(fd.get('field')))
     for cf in defn.get('calculatedFields') or []:
@@ -3373,7 +3504,7 @@ def selection_has_fields(items):
             if _ps_truthy(it.get('field')) or selection_has_fields(it.get('items')):
                 return True
             continue
-        if _ps_eq_bool(it.get('use'), False) or _ps_eq_bool(it.get('auto'), True):
+        if (not get_dsl_bool(it, ['use'], True)) or get_dsl_bool(it, ['auto'], False):
             continue
         if _ps_truthy(it.get('field')):
             return True
@@ -3387,7 +3518,7 @@ def find_groups_without_fields(items, inherited, out):
         if not isinstance(it, dict):
             continue
         item_type = _ps_str(it.get('type')) if it.get('type') else 'group'
-        if item_type.lower() != 'group' or _ps_eq_bool(it.get('use'), False):
+        if item_type.lower() != 'group' or (not get_dsl_bool(it, ['use'], True)):
             continue
         own = False
         if 'selection' in it:
@@ -3578,8 +3709,22 @@ def emit_settings_variants(lines, defn):
         if s.get('additionalProperties'):
             lines.append('\t\t\t<dcsset:additionalProperties>')
             for k, v in s['additionalProperties'].items():
+                # @name — xs:NMTOKEN: невалидный ключ платформа молча выбрасывает при загрузке
+                shown = json.dumps(str(k), ensure_ascii=False)
+                if not is_nm_token(str(k)):
+                    print(f'[ERROR] additionalProperties: key {shown} is not a valid NMTOKEN; '
+                          "allowed: letters, digits, '.', '-', '_', ':'", file=sys.stderr)
+                    sys.exit(1)
+                if v is None:
+                    val_text = ''
+                elif isinstance(v, (str, bool, int, float)):
+                    val_text = str(v)
+                else:
+                    print(f'[ERROR] additionalProperties: value for key {shown} must be a scalar '
+                          '(string, number, boolean or null)', file=sys.stderr)
+                    sys.exit(1)
                 lines.append(f'\t\t\t\t<v8:Property name="{esc_xml(str(k))}">')
-                lines.append(f'\t\t\t\t\t<v8:Value xsi:type="xs:string">{esc_xml_text(str(v))}</v8:Value>')
+                lines.append(f'\t\t\t\t\t<v8:Value xsi:type="xs:string">{esc_xml_text(val_text)}</v8:Value>')
                 lines.append('\t\t\t\t</v8:Property>')
             lines.append('\t\t\t</dcsset:additionalProperties>')
 

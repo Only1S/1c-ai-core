@@ -1,4 +1,4 @@
-﻿# subsystem-edit v1.27 — Edit existing 1C subsystem XML (+тип Bot; cfe-diff/cfe-borrow: недостающие типы)
+﻿# subsystem-edit v1.31 — Edit existing 1C subsystem XML (+тип Bot; cfe-diff/cfe-borrow: недостающие типы)
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 [CmdletBinding(PositionalBinding=$false)]
 param(
@@ -17,14 +17,23 @@ $ErrorActionPreference = "Stop"
 # идёт чинить скрипт, а не свой вызов. $source — файл или параметр. $expected заполняем только
 # для полиморфного входа: у файла подсказка была бы наполнителем. -Inline печатает ещё и то,
 # что доехало: у файла такого вопроса нет — путь назван, позицию дал парсер, файл на диске.
-# Возврат через -NoEnumerate: без него одноэлементный
-# JSON-массив разворачивался бы в скаляр вторым анруллингом.
+# Возврат через запятую: без неё одноэлементный JSON-массив разворачивался бы в скаляр
+# вторым анруллингом. Не Write-Output -NoEnumerate: pwsh 7.6 заворачивает им в List
+# и одиночный объект (issue #136).
 function ConvertFrom-JsonInput([string]$text, [string]$source, [string]$expected, [switch]$Inline) {
 	try {
 		# PS 5.1 на пустой строке отдаёт $null, а не ошибку — навык уходил дальше с $null,
 		# тогда как py-порт падал. Проверяем сами, чтобы порты вели себя одинаково.
 		if ([string]::IsNullOrWhiteSpace($text)) { throw 'input is empty' }
-		$parsed = $text | ConvertFrom-Json
+		# pwsh 7+ сам разворачивает массив верхнего уровня ([x] → x, [] → $null). Ключ -NoEnumerate
+		# появился там же: в 5.1 и pwsh 6 его нет, поэтому спрашиваем командлет, а не версию.
+		$cfj = @{}
+		$cfjKeys = (Get-Command ConvertFrom-Json).Parameters
+		if ($cfjKeys.ContainsKey('NoEnumerate')) { $cfj.NoEnumerate = $true }
+		# pwsh 7.5+ без -DateKind String превращает ISO-строки дат в DateTime, и в XML уходит формат
+		# локали; в 5.1 и pwsh до 7.5 ключа нет (5.1 даты и так не трогает).
+		if ($cfjKeys.ContainsKey('DateKind')) { $cfj.DateKind = 'String' }
+		$parsed = $text | ConvertFrom-Json @cfj
 	} catch {
 		$what = if ($expected) { "$source expects $expected" } else { "Invalid JSON in $source" }
 		if ($Inline) {
@@ -37,7 +46,7 @@ function ConvertFrom-JsonInput([string]$text, [string]$source, [string]$expected
 		[Console]::Error.WriteLine("[ERROR] ${what} ($($_.Exception.Message))")
 		exit 1
 	}
-	Write-Output -NoEnumerate $parsed
+	return ,$parsed
 }
 
 # --- Чтение входного JSON-файла ---
@@ -542,13 +551,19 @@ function Parse-ValueList([string]$val, [string]$opName) {
 
 # --- Operations ---
 function Do-AddContent([string[]]$items) {
+	$propsIndent = Get-ChildIndent $script:propsEl
 	$contentEl = $null
 	foreach ($child in $script:propsEl.ChildNodes) {
 		if ($child.NodeType -eq 'Element' -and $child.LocalName -eq "Content") {
 			$contentEl = $child; break
 		}
 	}
-	if (-not $contentEl) { Write-Error "No <Content> element found"; exit 1 }
+	# Content в XSD — последний в Properties; каркасы без него (заимствованные и старые) не запрещают правку
+	if (-not $contentEl) {
+		$contentEl = $script:xmlDoc.CreateElement("Content", $script:mdNs)
+		Insert-BeforeElement $script:propsEl $contentEl $null $propsIndent
+		Info "Created <Content> element"
+	}
 
 	# Get existing items for dedup
 	$existing = @()
@@ -559,7 +574,6 @@ function Do-AddContent([string[]]$items) {
 	}
 
 	# Determine indentation
-	$propsIndent = Get-ChildIndent $script:propsEl
 	$contentIndent = "$propsIndent`t"
 
 	# Expand self-closing if needed
@@ -594,7 +608,11 @@ function Do-RemoveContent([string[]]$items) {
 			$contentEl = $child; break
 		}
 	}
-	if (-not $contentEl) { Write-Error "No <Content> element found"; exit 1 }
+	# Нет <Content> — состав пуст; удалять нечего, но и падать незачем
+	if (-not $contentEl) {
+		foreach ($item in $items) { Warn "Content item not found: $item" }
+		return
+	}
 
 	foreach ($item in $items) {
 		$found = $false
@@ -693,7 +711,7 @@ function Do-SetProperty([string]$jsonVal) {
 	if ($propName -in $mlProps) {
 		if (-not $propValue) {
 			# Clear - make self-closing
-			$propEl.InnerXml = ""
+			$propEl.IsEmpty = $true
 			$script:modifyCount++
 			Info "Cleared $propName"
 		} else {
@@ -707,7 +725,7 @@ function Do-SetProperty([string]$jsonVal) {
 	}
 
 	if ($propName -eq "Comment") {
-		if (-not $propValue) { $propEl.InnerXml = "" }
+		if (-not $propValue) { $propEl.IsEmpty = $true }
 		else { $propEl.InnerText = $propValue }
 		$script:modifyCount++
 		Info "Set Comment = `"$propValue`""
@@ -716,10 +734,10 @@ function Do-SetProperty([string]$jsonVal) {
 
 	if ($propName -eq "Picture") {
 		if (-not $propValue) {
-			$propEl.InnerXml = ""
+			$propEl.IsEmpty = $true
 		} else {
 			$indent = Get-ChildIndent $script:propsEl
-			$picXml = "`r`n$indent`t<xr:Ref>$propValue</xr:Ref>`r`n$indent`t<xr:LoadTransparent>false</xr:LoadTransparent>`r`n$indent"
+			$picXml = "`r`n$indent`t<xr:Ref>$([System.Security.SecurityElement]::Escape($propValue))</xr:Ref>`r`n$indent`t<xr:LoadTransparent>false</xr:LoadTransparent>`r`n$indent"
 			$propEl.InnerXml = $picXml
 		}
 		$script:modifyCount++

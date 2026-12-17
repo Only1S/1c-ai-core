@@ -1,13 +1,8 @@
 """PreToolUse на Edit/Write/MultiEdit: не дать вручную править объект типовой конфигурации на поддержке поставщика.
 
-Перенос вендорного хука cc-1c-skills/hooks/support-guard.mjs (MIT, Nikolay-Shirokov) на Python (ADR-0002),
-с двумя нашими добавками, которые уже стоят в скриптах скиллов (реестр vendor-patch-registry):
-  - раскладка EDT: файл правил Configuration/ParentConfigurations.bin рядом с Configuration.mdo,
-    файл объекта <Каталог>/<Каталог>.mdo;
-  - EDT 2026.1: правила поддержки в Configuration.distr вместо ParentConfigurations.bin.
-Реакция — как у поставщика и у проверки внутри скиллов: editingAllowedCheck из .v8-project.json
-(deny по умолчанию | warn | off; у базы с подходящим configSrc — своё значение). Любая ошибка — пропуск.
+Перенос вендорного хука cc-1c-skills/hooks/support-guard.mjs (MIT, Nikolay-Shirokov) на Python, плюс раскладка EDT и Configuration.distr.
 """
+
 import json
 import os
 import re
@@ -95,8 +90,9 @@ def decide_support(target):
             d = parent
         res['cfg_dir'] = cfg_dir
         if not elem_uuid and cfg_dir:
-            elem_uuid = (root_uuid(os.path.join(cfg_dir, 'Configuration.xml'))
-                         or root_uuid(os.path.join(cfg_dir, 'Configuration', 'Configuration.mdo')))
+            elem_uuid = root_uuid(os.path.join(cfg_dir, 'Configuration.xml')) or root_uuid(
+                os.path.join(cfg_dir, 'Configuration', 'Configuration.mdo')
+            )
         text = None
         if bin_path and os.path.exists(bin_path):
             with open(bin_path, 'rb') as f:
@@ -123,11 +119,17 @@ def decide_support(target):
                 if best is None or f1 < best:
                     best = f1
         if g == 1:
-            res.update(blocked=True, code='capability-off',
-                       reason='возможность изменения конфигурации выключена (вся конфигурация read-only)')
+            res.update(
+                blocked=True,
+                code='capability-off',
+                reason='возможность изменения конфигурации выключена (вся конфигурация read-only)',
+            )
         elif best == 0:
-            res.update(blocked=True, code='locked',
-                       reason='объект на замке (поддержка поставщика) — прямое редактирование сломает обновления')
+            res.update(
+                blocked=True,
+                code='locked',
+                reason='объект на замке (поддержка поставщика) — прямое редактирование сломает обновления',
+            )
         return res
     except Exception:
         return {'blocked': False, 'code': None, 'reason': '', 'cfg_dir': None}
@@ -173,35 +175,47 @@ def edit_mode(cfg_dir, cwd):
 
 
 def diagnostic(code, target, cfg_dir):
-    head = ('[support-guard] Редактирование отклонено: это объект типовой конфигурации на поддержке поставщика, '
-            'прямое редактирование молча сломает будущие обновления.')
-    cfe = ('Рекомендуемый путь: внести доработку в расширение (навыки cfe-borrow / cfe-patch-method) — '
-           'состояние поддержки менять не нужно, обновления вендора сохраняются.')
+    head = (
+        '[support-guard] Редактирование отклонено: это объект типовой конфигурации на поддержке поставщика, '
+        'прямое редактирование молча сломает будущие обновления.'
+    )
+    cfe = (
+        'Рекомендуемый путь: внести доработку в расширение (навыки cfe-borrow / cfe-patch-method) — '
+        'состояние поддержки менять не нужно, обновления вендора сохраняются.'
+    )
     off_note = 'Снять проверку для этой базы: editingAllowedCheck = warn|off в .v8-project.json.'
-    edt_note = ('Проект EDT 2026.1 (правила в Configuration.distr): режим поддержки переключается в EDT, '
-                'скрипт support-edit этот формат не меняет.')
+    edt_note = (
+        'Проект EDT 2026.1 (правила в Configuration.distr): режим поддержки переключается в EDT, '
+        'скрипт support-edit этот формат не меняет.'
+    )
     root = cfg_dir or '<каталог дампа>'
     distr = bool(cfg_dir) and os.path.exists(os.path.join(cfg_dir, 'Configuration', 'Configuration.distr'))
     if code == 'capability-off':
-        lines = [head,
-                 'Состояние: у всей конфигурации выключена возможность изменения (режим read-only «из коробки») — '
-                 'поэтому объект «%s» редактировать нельзя.' % target,
-                 cfe,
-                 'Либо снять защиту явно (навык support-edit, два шага; скрипт выполняет владелец):',
-                 '  1. support-edit -Path "%s" -Capability on   — включить возможность изменения (объекты пока остаются на замке);' % root,
-                 '  2. support-edit -Path "%s" -Set editable   — открыть этот объект для редактирования.' % target,
-                 'Изменение применяется в базу полной загрузкой выгрузки и обходит механизм обновлений вендора.',
-                 off_note]
+        lines = [
+            head,
+            'Состояние: у всей конфигурации выключена возможность изменения (режим read-only «из коробки») — '
+            'поэтому объект «%s» редактировать нельзя.' % target,
+            cfe,
+            'Либо снять защиту явно (навык support-edit, два шага; скрипт выполняет владелец):',
+            '  1. support-edit -Path "%s" -Capability on   — включить возможность изменения (объекты пока остаются на замке);'
+            % root,
+            '  2. support-edit -Path "%s" -Set editable   — открыть этот объект для редактирования.' % target,
+            'Изменение применяется в базу полной загрузкой выгрузки и обходит механизм обновлений вендора.',
+            off_note,
+        ]
     else:
-        lines = [head,
-                 'Состояние: объект «%s» на замке (возможность изменения конфигурации включена, но сам объект не редактируется).' % target,
-                 cfe,
-                 'Либо разрешить редактирование этого объекта (навык support-edit, выбрать одно; скрипт выполняет владелец):',
-                 '  • support-edit -Path "%s" -Set editable      — редактировать и дальше получать обновления вендора '
-                 '(при обновлении возможны конфликты слияния);' % target,
-                 '  • support-edit -Path "%s" -Set off-support   — снять с поддержки: редактирование свободно, '
-                 'обновления по объекту больше не приходят.' % target,
-                 off_note]
+        lines = [
+            head,
+            'Состояние: объект «%s» на замке (возможность изменения конфигурации включена, но сам объект не редактируется).'
+            % target,
+            cfe,
+            'Либо разрешить редактирование этого объекта (навык support-edit, выбрать одно; скрипт выполняет владелец):',
+            '  • support-edit -Path "%s" -Set editable      — редактировать и дальше получать обновления вендора '
+            '(при обновлении возможны конфликты слияния);' % target,
+            '  • support-edit -Path "%s" -Set off-support   — снять с поддержки: редактирование свободно, '
+            'обновления по объекту больше не приходят.' % target,
+            off_note,
+        ]
     if distr:
         lines.append(edt_note)
     return '\n'.join(lines)
@@ -231,10 +245,17 @@ def main():
         if mode == 'off':
             continue
         if mode == 'warn':
-            sys.stderr.buffer.write(('[support-guard] ПРЕДУПРЕЖДЕНИЕ: %s. Цель: %s\n' % (r['reason'], target)).encode('utf-8'))
+            sys.stderr.buffer.write(
+                ('[support-guard] ПРЕДУПРЕЖДЕНИЕ: %s. Цель: %s\n' % (r['reason'], target)).encode('utf-8')
+            )
             return
-        out = {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
-                                      'permissionDecisionReason': diagnostic(r['code'], target, r['cfg_dir'])}}
+        out = {
+            'hookSpecificOutput': {
+                'hookEventName': 'PreToolUse',
+                'permissionDecision': 'deny',
+                'permissionDecisionReason': diagnostic(r['code'], target, r['cfg_dir']),
+            }
+        }
         sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode('utf-8'))
         return
 
@@ -242,8 +263,15 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except Exception as e:   # сбой барьера не молчит: контракт деградации enforcement-hooks (волна 2 п.2.9)
-        sys.stdout.buffer.write(json.dumps({'systemMessage': 'support-guard: DEGRADED — внутренняя ошибка, правка пропущена '
-                                            'без проверки поддержки: %s' % e}, ensure_ascii=False).encode('utf-8'))
+    except Exception as e:  # сбой барьера не молчит: контракт деградации (enforcement-hooks)
+        sys.stdout.buffer.write(
+            json.dumps(
+                {
+                    'systemMessage': 'support-guard: DEGRADED — внутренняя ошибка, правка пропущена '
+                    'без проверки поддержки: %s' % e
+                },
+                ensure_ascii=False,
+            ).encode('utf-8')
+        )
         sys.stdout.flush()
     sys.exit(0)

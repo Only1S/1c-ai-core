@@ -1,28 +1,9 @@
-"""Поднять MCP-сервер 1c-toolkit на ТЕСТОВОЙ базе проекта (команда /ones-core:toolkit).
+"""Поднять MCP-сервер 1c-toolkit на ТЕСТОВОЙ базе из реестра проекта через скилл db-run (команда /ones-core:toolkit).
+Выход: 0 — сервер поднят или уже был; 1 — не поднялся (причина — в logs/1c-toolkit.log); 2 — неверные входные данные.
 
     python run-1c-toolkit.py --plugin-data <папка данных плагина> [--db <id базы>] [--port <порт>] [--client thick|thin] [--project <папка проекта>] [--timeout 180] [--dry-run]
-
-Перенос tools/1c/run-1c-toolkit.ps1 мастера на Python с путями плагина (ADR-0002). Механизм — поставщика
-(ROCTUP/1c-mcp-toolkit, с v1.7.1): обработка открывается из командной строки 1С и по параметру
-/C "startup;mode=embedded;port=<порт>;auth=windows" сама поднимает встроенный HTTP/MCP-сервер.
-Запуск 1С — через скрипт скилла db-run (use-skills-not-manual-edits): он держит экранирование и проверку «процесс не упал».
-Откуда что берётся:
-  порт      — --port, иначе переменная ONEC_TOOLKIT_PORT (её пишет /ones-core:setup), по умолчанию 6003; сервер 1c-toolkit
-              плагина слушает только ONEC_TOOLKIT_PORT — тулкит на другом порту виден через свой сервер в .mcp.json проекта;
-  база      — --db (id из .v8-project.json), иначе default; только из реестра проекта, а в нём — лишь тестовые базы
-              (secrets-and-production-database);
-  вход      — /WA + auth=windows: без пароля в командной строке и в файлах; у базы с полем user без пароля
-              (демо-база эталона) — /N<user> + auth=password;
-  платформа — v8path записи базы, иначе v8path реестра, иначе ONEC_PLATFORM_BIN;
-  клиент    — --client, иначе поле client записи базы, по умолчанию thick (1cv8.exe); thin — 1cv8c.exe из той же папки
-              платформы: нет такого файла — отказ, без подмены толстым клиентом;
-  обработка — <папка данных>/bin/mcp-toolkit/MCP_Toolkit.epf (ставит установщик программ);
-  состояние — <папка данных>/state/1c-toolkit-bases.json: порт -> проект и база; по нему барьер ПДн (guard-personal-data)
-              берёт отметку pd базы. Пишется перед стартом 1С, снимается, если 1С не стартовала.
-ENTERPRISE — живой сеанс, а не пакетный запуск: готовность ждём по порту, ничего не останавливаем (остановка процессов 1С —
-только по пути своей базы и отдельно). Идемпотентен: порт уже слушает — выход 0 без второго сеанса.
-Выход: 0 — сервер поднят или уже был; 1 — не поднялся (причина — в logs/1c-toolkit.log проекта); 2 — неверные входные данные.
 """
+
 import argparse
 import datetime
 import json
@@ -36,6 +17,11 @@ import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
+
+
+def expand_env_refs(p):
+    """%ИМЯ% в пути базы из реестра — значение из окружения (%USERPROFILE%\\…); переменной нет — как есть."""
+    return re.sub(r'%([A-Za-z_][\w()]*)%', lambda mm: os.environ.get(mm.group(1), mm.group(0)), p)
 
 
 def db_run_script():
@@ -63,8 +49,7 @@ def listening(port):
 
 
 def write_base_state(plugin_data, port, project, db_id, pid=None):
-    """Записать, на какой базе поднят тулкит на порту (db_id=None — снять запись); pid — процесс 1С: барьер ПДн верит
-    записи, только пока этот процесс жив (аудит 30.10.2026: запись переживала сеанс 1С)."""
+    """Записать базу тулкита на порту (db_id=None — снять); pid — процесс 1С: барьер ПДн верит записи, пока он жив."""
     path = os.path.join(os.path.abspath(plugin_data), 'state', '1c-toolkit-bases.json')
     try:
         with open(path, encoding='utf-8') as f:
@@ -75,8 +60,11 @@ def write_base_state(plugin_data, port, project, db_id, pid=None):
     if db_id is None:
         ports.pop(str(port), None)
     else:
-        ports[str(port)] = {'project': os.path.abspath(project), 'db': db_id,
-                            'since': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+        ports[str(port)] = {
+            'project': os.path.abspath(project),
+            'db': db_id,
+            'since': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        }
         if pid:
             ports[str(port)]['pid'] = pid
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -91,7 +79,11 @@ def main():
     ap.add_argument('--plugin-data', required=True, help='папка данных плагина (${CLAUDE_PLUGIN_DATA})')
     ap.add_argument('--db', help='id базы из .v8-project.json (по умолчанию — default)')
     ap.add_argument('--port', type=int, help='порт тулкита (по умолчанию — ONEC_TOOLKIT_PORT)')
-    ap.add_argument('--client', choices=('thick', 'thin'), help='клиент 1С: thick — 1cv8.exe, thin — 1cv8c.exe (по умолчанию — поле client базы, иначе thick)')
+    ap.add_argument(
+        '--client',
+        choices=('thick', 'thin'),
+        help='клиент 1С: thick — 1cv8.exe, thin — 1cv8c.exe (по умолчанию — поле client базы, иначе thick)',
+    )
     ap.add_argument('--project', default=os.getcwd())
     ap.add_argument('--timeout', type=int, default=180)
     ap.add_argument('--dry-run', action='store_true', help='только показать, что будет запущено')
@@ -132,26 +124,39 @@ def main():
     db = next((d for d in dbs if d.get('id') == want), None)
     if not db:
         ids = ', '.join(str(d.get('id')) for d in dbs)
-        log('в .v8-project.json нет базы %r (%s); зарегистрированы: %s' % (want, '--db' if a.db else 'default', ids or 'ни одной'))
+        log(
+            'в .v8-project.json нет базы %r (%s); зарегистрированы: %s'
+            % (want, '--db' if a.db else 'default', ids or 'ни одной')
+        )
         return 2
-    # Порт — после проверки входа: иначе запущенный тулкит выдавал «поднят» (код 0) и на базе не из реестра (18.10.2026)
+    # Порт — после проверки базы: иначе запущенный тулкит давал «поднят» (код 0) и на базе не из реестра
     if listening(port):
-        log('порт %d уже слушает — 1c-toolkit поднят (на какой базе — скрипт не проверяет), второй сеанс 1С не открываю' % port)
+        log(
+            'порт %d уже слушает — 1c-toolkit поднят (на какой базе — скрипт не проверяет), второй сеанс 1С не открываю'
+            % port
+        )
         return 0
     epf = os.path.join(os.path.abspath(a.plugin_data), 'bin', 'mcp-toolkit', 'MCP_Toolkit.epf')
     script = db_run_script()
-    for need, what in ((epf, 'обработки MCP_Toolkit.epf (поставит установщик программ)'), (script, 'скрипта скилла db-run')):
+    for need, what in (
+        (epf, 'обработки MCP_Toolkit.epf (поставит установщик программ)'),
+        (script, 'скрипта скилла db-run'),
+    ):
         if not need or not os.path.isfile(need):
             log('нет %s: %s' % (what, need))
             return 2
 
-    # Вход: /WA + auth=windows. База с именованным пользователем без пароля (демо-база эталона, учебная) /WA не пускает —
-    # 1С сразу выходит с кодом 1; ей вход /N<имя> + auth=password. Пароль-значение в командную строку не кладём:
-    # пользователь с паролем остаётся на /WA (secrets-and-production-database).
+    # Пользователя без пароля /WA не пускает (1С выходит с кодом 1) — ему /N<имя>; пароль в командную строку не кладём.
     user = str(db.get('user') or '')
     by_name = bool(user) and not str(db.get('password') or '')
-    args = [sys.executable, script, '-Execute', epf, '-CParam',
-            'startup;mode=embedded;port=%d;auth=%s' % (port, 'password' if by_name else 'windows')]
+    args = [
+        sys.executable,
+        script,
+        '-Execute',
+        epf,
+        '-CParam',
+        'startup;mode=embedded;port=%d;auth=%s' % (port, 'password' if by_name else 'windows'),
+    ]
     args += ['-UserName', user] if by_name else ['-AdditionalV8Arguments', '/WA']
     login = 'пользователь базы /N' if by_name else '/WA'
     v8 = db.get('v8path') or reg.get('v8path') or os.environ.get('ONEC_PLATFORM_BIN')
@@ -162,7 +167,10 @@ def main():
     if client == 'thin':
         thin = thin_client(v8)
         if not thin:
-            log('тонкий клиент: нет 1cv8c рядом с платформой %r — задайте v8path в .v8-project.json или ONEC_PLATFORM_BIN' % (v8 or ''))
+            log(
+                'тонкий клиент: нет 1cv8c рядом с платформой %r — задайте v8path в .v8-project.json или ONEC_PLATFORM_BIN'
+                % (v8 or '')
+            )
             return 2
         v8 = thin
         login += ', тонкий клиент'
@@ -171,7 +179,7 @@ def main():
     if db.get('type') == 'server':
         args += ['-InfoBaseServer', str(db.get('server', '')), '-InfoBaseRef', str(db.get('ref', ''))]
     else:
-        args += ['-InfoBasePath', str(db.get('path', ''))]
+        args += ['-InfoBasePath', expand_env_refs(str(db.get('path', '')))]
     if a.dry_run:
         print('Будет запущено (база %r, порт %d):' % (db.get('id'), port))
         print('  ' + ' '.join('"%s"' % x if ' ' in x or ';' in x else x for x in args))
@@ -191,9 +199,12 @@ def main():
         try:
             write_base_state(a.plugin_data, port, proj, None)
         except OSError as e:
-            log('не снял запись о базе порта %d (%s) — уберите её из state/1c-toolkit-bases.json папки данных' % (port, e))
+            log(
+                'не снял запись о базе порта %d (%s) — уберите её из state/1c-toolkit-bases.json папки данных'
+                % (port, e)
+            )
         return 1
-    pm = re.search(r'^PID:\s*(\d+)', r.stdout, re.M)   # db-run печатает номер процесса 1С
+    pm = re.search(r'^PID:\s*(\d+)', r.stdout, re.M)  # db-run печатает номер процесса 1С
     if pm:
         try:
             write_base_state(a.plugin_data, port, proj, db.get('id'), int(pm.group(1)))
@@ -205,8 +216,10 @@ def main():
     while time.time() < deadline and not listening(port):
         time.sleep(2)
     if not listening(port):
-        log('за %d с порт %d не поднялся. Вероятно, 1С ждёт ручного действия: вход /WA не настроен для этого '
-            'пользователя или обработка запросила подтверждение безопасного режима' % (a.timeout, port))
+        log(
+            'за %d с порт %d не поднялся. Вероятно, 1С ждёт ручного действия: вход /WA не настроен для этого '
+            'пользователя или обработка запросила подтверждение безопасного режима' % (a.timeout, port)
+        )
         return 1
     try:
         with urllib.request.urlopen('http://127.0.0.1:%d/health' % port, timeout=5) as resp:

@@ -42,6 +42,14 @@ parser.add_argument("-Limit", type=int, default=150, help="Max lines to show")
 parser.add_argument("-Offset", type=int, default=0, help="Lines to skip")
 parser.add_argument("-OutFile", default="", help="Write output to file")
 args = ci_parse_args(parser)
+# правка ядра (06.12.2026): раскладка EDT — не формат этого скрипта; правка молча записала бы формат Конфигуратора
+_dc_p = str(args.RightsPath or "")
+_dc_dir = os.path.dirname(os.path.abspath(_dc_p))
+if os.path.splitext(_dc_p)[1].lower() in (".cmi", ".mdo", ".rights") or os.path.isfile(
+        os.path.join(_dc_dir, os.path.basename(_dc_dir) + ".mdo")):
+    print("Error: -RightsPath — раскладка проекта EDT (.cmi/.mdo/.rights), а скрипт пишет и читает формат выгрузки "
+          "Конфигуратора. В проекте EDT — через edt-mcp (get_metadata_details / modify_metadata).")
+    sys.exit(1)
 
 # --- Output helper (collect all, paginate at the end) ---
 lines_buf = []

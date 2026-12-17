@@ -1,28 +1,65 @@
-// web-test cli/exec-context v1.3 — buildContext + executeScript для run/exec/test
+// web-test cli/exec-context v1.5 — buildContext + executeScript для run/exec/test
 // Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
-import { readFileSync, writeFileSync } from 'fs';
-import { resolve } from 'path';
+import { mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { resolve, dirname } from 'path';
+import { fileURLToPath } from 'url';
 import * as browser from '../browser.mjs';
+import { resetSlideRun } from '../engine/recording/slides/index.mjs';
+import { anchorLocator } from '../engine/recording/anchors.mjs';
 import { elapsed, slugify, withDeadline, softDeadline, DeadlineError } from './util.mjs';
-import { STATE_DIR } from './session.mjs';
+import { resolveStateDir } from './session-store.mjs';
 
-// dev_core: скриншот ошибки — в папке состояния проекта (session.mjs), а не в папке скилла
-const DEFAULT_ERROR_SHOT_PATH = resolve(STATE_DIR, 'error-shot.png');
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const DEFAULT_ERROR_SHOT_PATH = resolve(__dirname, '..', '..', 'error-shot.png');
 
-// Where 1C-error screenshots go. The default is a single fixed file: fine for
-// interactive `exec`/`run` (last error wins, easy to find), wrong for a test run
-// where every test needs its own file inside reportDir. cmdTest overrides this.
-let errorShotDir = null;
-let errorShotSeq = 0;
-
-export function setErrorShotDir(dir) {
-  errorShotDir = dir;
-  errorShotSeq = 0;
+// dev_core: скриншот без своей папки — в папке состояния проекта, а не в папке скилла (в плагине она общая на все проекты)
+function defaultErrorShotPath() {
+  try {
+    const { stateDir } = resolveStateDir({ lenientConfig: true });
+    mkdirSync(stateDir, { recursive: true });
+    return resolve(stateDir, 'error-shot.png');
+  } catch {
+    return DEFAULT_ERROR_SHOT_PATH;
+  }
 }
 
-function nextErrorShotPath(label) {
-  if (!errorShotDir) return DEFAULT_ERROR_SHOT_PATH;
-  return resolve(errorShotDir, `onec-error-${++errorShotSeq}-${slugify(label || 'shot')}.png`);
+// Where 1C-error screenshots go. Unconfigured calls fall back to a fixed file; start/run set
+// a scoped directory; cmdTest points them at reportDir (or disables them entirely).
+let errorShotDir = null;
+let errorShotPrefix = null;
+let errorShotSeq = 0;
+let errorShotsDisabled = false;
+
+/** `test` contract: one directory, names stay `onec-error-<n>-<slug>.png`. */
+export function setErrorShotDir(dir) {
+  errorShotDir = dir;
+  errorShotPrefix = null;
+  errorShotSeq = 0;
+  errorShotsDisabled = false;
+}
+
+/** `start`/`run`: a directory plus an owner prefix, so parallel sessions do not overwrite. */
+export function setErrorShotScope({ dir, prefix, disabled = false } = {}) {
+  errorShotDir = dir || null;
+  errorShotPrefix = prefix || null;
+  errorShotSeq = 0;
+  errorShotsDisabled = !!disabled;
+}
+
+/** `test --screenshot=off`: never take or write an error screenshot. */
+export function setErrorShotsDisabled(disabled = true) {
+  errorShotsDisabled = !!disabled;
+}
+
+export function nextErrorShotPath(label) {
+  if (errorShotsDisabled) return null;
+  const slug = slugify(label || 'shot');
+  if (!errorShotDir) return defaultErrorShotPath();
+  mkdirSync(errorShotDir, { recursive: true }); // lazy: no directory until an error happens
+  if (errorShotPrefix) {
+    return resolve(errorShotDir, `error-${errorShotPrefix}-${++errorShotSeq}-${slug}.png`);
+  }
+  return resolve(errorShotDir, `onec-error-${++errorShotSeq}-${slug}.png`);
 }
 
 /**
@@ -63,8 +100,18 @@ export function buildContext({ noRecord = false } = {}) {
     for (const fn of ['showCaption', 'hideCaption']) {
       ctx[fn] = noop;
     }
+    // no voice, but the words are checked as in the recording (a wrong anchor must not wait for the real run)
+    ctx.speak = async (text) => {
+      if (typeof text !== 'string' || !text.trim()) throw new Error('speak: the phrase to say (a non-empty string)');
+      const next = anchorLocator(text);
+      let n = 0;
+      return { seconds: 0, at: async (x) => { next(x, `speak at ${++n}`); return { t: 0, by: 'estimate', late: 0 }; } };
+    };
     ctx.isRecording = () => false;
     ctx.getCaptions = () => [];
+    // slides are still drawn (the page state matters for debugging), without TTS and with short holds
+    ctx.showSlide = (spec, opts = {}) => browser.showSlide(spec, { ...opts, fast: 0.3 });
+    ctx.prepareSlides = (specs, opts = {}) => browser.prepareSlides(specs, { ...opts, validateOnly: true });
   }
 
   // Wrap action functions to auto-detect 1C errors (modal, balloon)
@@ -83,11 +130,13 @@ export function buildContext({ noRecord = false } = {}) {
       if (errors?.modal || errors?.balloon) {
         // Screenshot while the error modal is still visible (before fetchErrorStack closes it)
         let errorShot;
-        try {
-          const png = await ctx.screenshot();
-          errorShot = nextErrorShotPath(name);
-          writeFileSync(errorShot, png);
-        } catch {}
+        if (!errorShotsDisabled) {
+          try {
+            const png = await ctx.screenshot();
+            errorShot = nextErrorShotPath(name);
+            writeFileSync(errorShot, png);
+          } catch {}
+        }
         // Try to fetch call stack for modal errors before throwing
         let stack = null;
         if (errors?.modal && typeof ctx.fetchErrorStack === 'function') {
@@ -116,10 +165,11 @@ export async function executeScript(code, { noRecord, timeoutMs } = {}) {
 
   const t0 = Date.now();
   try {
+    resetSlideRun();   // slide numbers (theme.frame) start over with every script
     const ctx = buildContext({ noRecord });
 
     // Normalize Windows backslash paths to prevent JS parse errors
-    // (e.g. C:\Users\<name>\… → \u triggers "Invalid Unicode escape sequence")
+    // (e.g. C:\Users\... → \u triggers "Invalid Unicode escape sequence")
     code = code.replace(/[A-Za-z]:\\[^\s'"`;\n)}\]]+/g, m => m.replace(/\\/g, '/'));
 
     const AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
@@ -152,7 +202,7 @@ export async function executeScript(code, { noRecord, timeoutMs } = {}) {
 
     // Error screenshot (skip if already taken before fetchErrorStack closed the modal)
     let shotFile = e.onecError?.screenshot;
-    if (!shotFile) {
+    if (!shotFile && !errorShotsDisabled) {
       const shot = await softDeadline(browser.screenshot(), 5000, 'screenshot');
       if (shot.ok) {
         try {

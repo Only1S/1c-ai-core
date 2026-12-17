@@ -19,25 +19,27 @@
 Без --out исправление пишется на место — для проектов EDT так не делать: модуль загружается
 в модель через write_module_source (правило docs/tools/edt-mcp-pitfalls.md).
 """
-import io, os, re, sys
+
+import io
+import os
+import re
+import sys
 
 sys.stdout.reconfigure(encoding='utf-8')
 
 METHOD = re.compile(r'^\s*(?:(?:Асинх|Async)\s+)?(Процедура|Функция|Procedure|Function)\s+(\w+)', re.I)
 END = re.compile(r'^\s*(КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)', re.I)
 SECTION = re.compile(r'^\s*//\s*(Параметры|Возвращаемое значение|Parameters|Returns)\s*:', re.I)
-# BSLLS:<Правило>-off/-on — штатное подавление bsl-analyzer, служебная директива, а не пояснение.
-# Совпадение — по синтаксису директивы, а не по упоминанию: строка прозы со ссылкой вида
-# «(v8std BSLLS:TryNumber)» директивой не является (обрывки фраз оставались при чистке 01.10.2026).
-# ACC:/АПК: — подавление проверки АПК; @NON-NLS-n, @query-part-n, @Access-right-n, @NStr-n — метки строк для перевода
-# (две настоящие конфигурации, 30.10.2026: больше 3400 из 11 509 комментариев в конце строк с кодом).
-DIRECTIVE = re.compile(r'^\s*//\s*(@skip-check\b|@skip-warning\b|@strict-types\b|BSLLS:\w+-(?:off|on)\b|'
-                       r'@non-nls\b|@query-part\b|@access-right\b|@nstr\b|(?:ACC|CAC|APK|АПК):\d+|Логика наполняется)', re.I)
+# Директивы анализаторов и метки перевода — служебные; совпадение по синтаксису: «(v8std BSLLS:TryNumber)» в прозе не директива.
+DIRECTIVE = re.compile(
+    r'^\s*//\s*(@skip-check\b|@skip-warning\b|@strict-types\b|BSLLS:\w+-(?:off|on)\b|'
+    r'@non-nls\b|@query-part\b|@access-right\b|@nstr\b|(?:ACC|CAC|APK|АПК):\d+|Логика наполняется)',
+    re.I,
+)
 
 
 def line_comment(line, in_string=False):
-    """Комментарий строки кода: (его текст или '', открыт ли строковый литерал в конце строки). Многострочный литерал продолжается
-    строкой с «|», между такими строками синтаксис допускает пустую строку и комментарий; иная строка — литерал уже закончился."""
+    """Комментарий строки кода и открыт ли литерал в конце: литерал продолжает строка с «|», пустая и комментарий его не рвут."""
     stripped = line.strip()
     if stripped.startswith('//'):
         return stripped, in_string
@@ -130,7 +132,7 @@ def first_sentence(parts, indent):
     text = ' '.join(p.strip().lstrip('/').strip() for p in parts).strip()
     sentence = text
     for match in re.finditer(r'[.!?](\s|$)', text):
-        candidate = text[:match.start() + 1]
+        candidate = text[: match.start() + 1]
         word = re.split(r'[\s(]', candidate[:-1])[-1].lower()
         if word in ABBREVIATIONS or candidate.count('(') > candidate.count(')'):
             continue
@@ -157,7 +159,7 @@ def header_range(lines, method_index):
 
 def fix_header(lines, start, end, report, name):
     block = lines[start:end]
-    comment_rows = [i for i, l in enumerate(block) if l.strip().startswith('//')]
+    comment_rows = [i for i, ln in enumerate(block) if ln.strip().startswith('//')]
     if not comment_rows:
         return block
 
@@ -184,7 +186,7 @@ def fix_header(lines, start, end, report, name):
     drop = set(prose)
     replacement = {}
     if len(description) > 1:
-        indent = block[description[0]][:len(block[description[0]]) - len(block[description[0]].lstrip())]
+        indent = block[description[0]][: len(block[description[0]]) - len(block[description[0]].lstrip())]
         sentence = first_sentence([block[i] for i in description], indent)
         if sentence is None:
             report.append(('ВРУЧНУЮ: первое предложение длиннее 120 символов', name))
@@ -214,7 +216,7 @@ def code_fingerprint(text):
     for line in text.replace('\r\n', '\n').split('\n'):
         comment, in_string = line_comment(line, in_string)
         stripped = line.strip()
-        stripped = stripped[:len(stripped) - len(comment)].rstrip()
+        stripped = stripped[: len(stripped) - len(comment)].rstrip()
         if stripped:
             code.append(stripped)
     return code
@@ -229,7 +231,6 @@ def fix(path):
     inside = False
     in_string = False
     removed_in_body = False
-    pending_header_from = None
 
     index = 0
     while index < len(lines):
@@ -253,7 +254,7 @@ def fix(path):
             removed_in_body = False
             if comment and stripped != comment and not is_directive(comment):
                 report.append(('удалён комментарий в теле', comment[:70]))
-                line = line.rstrip()[:-len(comment)].rstrip()
+                line = line.rstrip()[: -len(comment)].rstrip()
             output.append(line)
             index += 1
             continue
@@ -263,7 +264,7 @@ def fix(path):
             start = header_range(lines, index)
             header_lines = len(lines[start:index])
             if header_lines:
-                del output[len(output) - header_lines:]
+                del output[len(output) - header_lines :]
                 output.extend(fix_header(lines, start, index, report, match.group(2)))
             output.append(line)
             inside = True
@@ -283,8 +284,7 @@ def main(argv):
     out_dir = None
     if '--out' in argv:
         out_dir = argv[argv.index('--out') + 1]
-    paths = [a for i, a in enumerate(argv)
-             if not a.startswith('--') and not (i > 0 and argv[i - 1] == '--out')]
+    paths = [a for i, a in enumerate(argv) if not a.startswith('--') and not (i > 0 and argv[i - 1] == '--out')]
 
     total = 0
     for path in paths:

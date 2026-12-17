@@ -113,6 +113,18 @@ python "${CLAUDE_SKILL_DIR}/scripts/db-repo.py" -Command <подкоманда> 
 
 > `*` — нужен либо `-InfoBasePath`, либо пара `-InfoBaseServer` + `-InfoBaseRef`
 
+### Ссылки на секреты
+
+Любой пароль — `-Password`, `-RepositoryPassword`, `repository.password` (и
+`extensions[].repository.password`) — может быть ссылкой `secret://provider/ref`: передавай её как есть, навык
+разрешит значение. Провайдеры регистрируются только в пользовательском конфиге
+`%APPDATA%\cc-1c-skills\secrets.json` (POSIX: `$XDG_CONFIG_HOME` или `~/.config`); другой файл —
+через `CC_1C_SKILLS_SECRETS_CONFIG` (абсолютный путь). Формат:
+`{"version": 1, "personal": {"command": "...", "args": ["...", "{ref}"]}}`.
+`secret://env/NAME` берёт переменную окружения. Обычная строка, битая ссылка и незарегистрированный
+провайдер остаются обычным паролем; `secret://` в имени пользователя запрещён. Значение секрета не
+печатается.
+
 ### `-Force`
 
 | Подкоманда | Что делает |

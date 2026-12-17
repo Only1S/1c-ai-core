@@ -1,13 +1,8 @@
-"""PreToolUse на Grep: подмешать факты из индекса кода (code-index), ничего не запрещая.
+"""PreToolUse на Grep: по чистому имени подмешать процедуры и функции из индекса кода (code-index), ничего не запрещая.
 
-Перенос enrich-code-facts.ps1 на Python (ADR-0002); сверяется проверками contour-tests (раздел 12).
-Когда поиск идёт по «чистому» имени (не регулярному выражению), хук спрашивает индекс и отдаёт найденные
-процедуры и функции через additionalContext — это точнее сырого поиска по тексту. Grep выполняется в любом случае.
-Ограничители цены (запуск индексатора ~0,3 с): только чистое имя; только если индекс существует; одна и та же
-подсказка — один раз за сессию; таймаут 5 с. Любая ошибка, пустой результат, нет индекса — молчание.
-Где индексатор: в плагине — ${CLAUDE_PLUGIN_DATA}/bin/code-index/bsl-indexer.exe; без плагина (в мастере ядра) —
-та же стандартная папка данных плагина в профиле пользователя, затем прежний tools/code-index/bsl-indexer.exe.
+Подсказка — один раз за сессию, таймаут 5 с; ошибка, пустой результат или нет индекса — молчание.
 """
+
 import hashlib
 import json
 import os
@@ -18,19 +13,21 @@ import time
 
 
 def temp_dir():
-    """Папка временных файлов, как tempfile.gettempdir(), но без импорта tempfile: он тянет shutil и random — около 50 мс
-    на каждом вызове частого хука (замер 11.11.2026). Порядок переменных — как у tempfile; нет ни одной — сам tempfile."""
+    """Папка временных файлов без импорта tempfile: он тянет shutil и random — около 50 мс на каждом вызове частого хука."""
     for k in ('TMPDIR', 'TEMP', 'TMP'):
         d = os.environ.get(k)
         if d and os.path.isdir(d) and os.access(d, os.W_OK):
             return os.path.abspath(d)
     import tempfile
+
     return tempfile.gettempdir()
 
 
 def plugin_data():
     """Папка данных плагина: из переменной плагина, иначе стандартная в профиле пользователя (мастер ядра работает без плагина)."""
-    return os.environ.get('CLAUDE_PLUGIN_DATA') or os.path.join(os.path.expanduser('~'), '.claude', 'plugins', 'data', 'ones-core-ones-core')
+    return os.environ.get('CLAUDE_PLUGIN_DATA') or os.path.join(
+        os.path.expanduser('~'), '.claude', 'plugins', 'data', 'ones-core-ones-core'
+    )
 
 
 def indexer_path(root):
@@ -72,7 +69,7 @@ def main():
     except subprocess.TimeoutExpired:
         return
     open(mark, 'w').close()
-    # метки старше суток — убрать (ревизия Р-32: копились во TEMP без конца)
+    # метки старше суток — убрать, иначе копятся во TEMP без конца
     tmp, now = temp_dir(), time.time()
     for name in os.listdir(tmp):
         if name.startswith('cc-enrich-'):
@@ -94,11 +91,14 @@ def main():
         lines.append('  %s%s  строки %s-%s' % (f.get('name'), sig, f.get('line_start'), f.get('line_end')))
     if len(fns) > 5:
         lines.append('  ... ещё %d' % (len(fns) - 5))
-    text = '\n'.join([
-        "[code-index] Символ '%s' есть в индексе — вот факты (сырой Grep их не даёт):" % pattern,
-        '\n'.join(lines),
-        'Дальше точнее: get_callers / get_call_tree (кто вызывает), get_file_summary (карта файла), grep_body (поиск в телах). '
-        'Индекс отражает состояние на момент индексации.'])
+    text = '\n'.join(
+        [
+            "[code-index] Символ '%s' есть в индексе — вот факты (сырой Grep их не даёт):" % pattern,
+            '\n'.join(lines),
+            'Дальше точнее: get_callers / get_call_tree (кто вызывает), get_file_summary (карта файла), grep_body (поиск в телах). '
+            'Индекс отражает состояние на момент индексации.',
+        ]
+    )
     payload = {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': text}}
     sys.stdout.buffer.write(json.dumps(payload, ensure_ascii=False).encode('utf-8'))
     sys.stdout.flush()

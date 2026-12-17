@@ -22,8 +22,8 @@ metadata:
    | Метаданные (создать/править/изучить/удалить) | `meta-compile`, `meta-edit`, `meta-info`, `meta-decompile`⛔, `meta-remove`⛔, `meta-validate` |
    | Конфигурация целиком | `cf-init`, `cf-info`, `cf-edit`, `cf-validate`; распаковка чужой поставки без платформы — `cf-unpack`; обновление доработанной типовой на релиз — `cf-vendor-update`; дубли uuid в EDT — `uuid-validate`; XSD-схемы формата выгрузки — `v8-xsd-fetch` |
    | Поддержка типовой («замок») | `support-edit`⛔ |
-   | Расширения (CFE) | `cfe-init`, `cfe-borrow`, `cfe-patch-method`, `cfe-diff`, `cfe-validate`; влияние нового релиза типовой на расширение — `cfe-update-impact` (только чтение, три выгрузки) |
-   | Управляемые формы | `form-compile`, `form-edit`, `form-add`, `form-info`, `form-patterns`, `form-validate`, `form-decompile`⛔, `form-remove`⛔ |
+   | Расширения (CFE) | `cfe-init`, `cfe-borrow`, `cfe-patch-method`, `cfe-diff`, `cfe-validate`; перенос правок расширения в основную конфигурацию (проверить, что перенесено, и перенести остальное) — `cfe-transfer`; влияние нового релиза типовой на расширение — `cfe-update-impact` (только чтение, три выгрузки) |
+   | Управляемые формы | `form-compile`, `form-edit`, `form-add`, `form-info`, `form-validate`, `form-decompile`⛔, `form-remove`⛔ |
    | Обычные формы (Form.bin выгрузки) | `form-ordinary` — правка обычной формы с загрузкой в тестовую базу; `form-bin-module` — модули в отдельное дерево `.bsl` для поиска и ревью (только чтение) |
    | Роли и права | `role-compile`, `role-edit`, `role-info`, `role-validate` |
    | Подсистемы и командный интерфейс | `subsystem-compile`, `subsystem-edit`, `subsystem-info`, `subsystem-validate`, `interface-edit`, `interface-validate` |

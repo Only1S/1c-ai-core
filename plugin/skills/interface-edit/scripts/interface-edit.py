@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# interface-edit v1.24 — Edit 1C CommandInterface.xml (+русские алиасы типов: формы с ё и без)
+# interface-edit v1.26 — Edit 1C CommandInterface.xml (+русские алиасы типов: формы с ё и без)
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -588,6 +588,14 @@ def main():
     parser.add_argument("-CreateIfMissing", action="store_true")
     parser.add_argument("-NoValidate", action="store_true")
     args = ci_parse_args(parser)
+    # правка ядра (06.12.2026): раскладка EDT — не формат этого скрипта; правка молча записала бы формат Конфигуратора
+    _dc_p = str(args.CIPath or "")
+    _dc_dir = os.path.dirname(os.path.abspath(_dc_p))
+    if os.path.splitext(_dc_p)[1].lower() in (".cmi", ".mdo", ".rights") or os.path.isfile(
+            os.path.join(_dc_dir, os.path.basename(_dc_dir) + ".mdo")):
+        print("Error: -CIPath — раскладка проекта EDT (.cmi/.mdo/.rights), а скрипт пишет и читает формат выгрузки "
+              "Конфигуратора. В проекте EDT — через edt-mcp (get_metadata_details / modify_metadata).")
+        sys.exit(1)
 
     # --- Mode validation ---
     if args.DefinitionFile and args.Operation:

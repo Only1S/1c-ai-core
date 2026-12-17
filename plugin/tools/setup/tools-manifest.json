@@ -4,12 +4,13 @@
     {
       "name": "code-index",
       "purpose": "индексатор кода 1С — поиск по коду, вызовы и связи (MCP-сервер code-index)",
-      "version": "1.17.1",
+      "version": "1.19.11",
       "license": "MIT",
       "repo": "Regsorm/code-index-mcp",
       "asset": "bsl-indexer-windows-x64.zip",
-      "url": "https://github.com/Regsorm/code-index-mcp/releases/download/v1.17.1/bsl-indexer-windows-x64.zip",
-      "sha256": "6a0d9d59eb083f96b3b5a8663b8a21c1afe81e699668d7c2dc024e420272d72d",
+      "url": "https://github.com/Regsorm/code-index-mcp/releases/download/v1.19.11/bsl-indexer-windows-x64.zip",
+      "sha256": "dc0c0e024bbf4c7979b20e4834910b15dbfa8ea312d19502bd40971402d8ae91",
+      "probe": ["bsl-indexer.exe", "--version"],
       "kind": "zip",
       "extract": [
         "bsl-indexer.exe"
@@ -18,12 +19,12 @@
     {
       "name": "bsl-context",
       "purpose": "справка по встроенному языку и платформе 1С (MCP-сервер bsl-context)",
-      "version": "0.24.1",
+      "version": "0.25.0",
       "license": "MIT (с атрибуцией двух авторов)",
       "repo": "Regsorm/bsl-context",
       "asset": "bsl-context-windows-x64.zip",
-      "url": "https://github.com/Regsorm/bsl-context/releases/download/v0.24.1/bsl-context-windows-x64.zip",
-      "sha256": "1986343d89af0cd1e09378982a5fcfef027d299d5571c9fa82ea61f15d4415d6",
+      "url": "https://github.com/Regsorm/bsl-context/releases/download/v0.25.0/bsl-context-windows-x64.zip",
+      "sha256": "3911f1905a1fa603b2b9d831d16d9e3998d67ef6b020beb44cff74aba4042da1",
       "kind": "zip",
       "extract": [
         "bsl-context-rs.exe"
@@ -32,14 +33,15 @@
     {
       "name": "bsl-analyzer",
       "purpose": "анализатор кода 1С — автоматическая проверка после каждой правки модуля .bsl",
-      "version": "0.4.6",
+      "version": "0.4.10",
       "license": "LGPL-3.0-or-later (поставляемая сборка)",
       "repo": "itrous/bsl-analyzer",
-      "asset": "bsl-analyzer-windows-amd64.exe",
-      "url": "https://github.com/itrous/bsl-analyzer/releases/download/v0.4.6/bsl-analyzer-windows-amd64.exe",
-      "sha256": "c816d273b176785311e7df30cdfee470b60c82906e010ec9e37322cb65d9cc21",
+      "asset": "bsl-analyzer-app-windows-amd64.exe",
+      "url": "https://github.com/itrous/bsl-analyzer/releases/download/v0.4.10/bsl-analyzer-app-windows-amd64.exe",
+      "sha256": "91e2a53be5298970a02f84424c116a2e09412f6d0aae13a1769118f377611764",
       "kind": "file",
-      "save_as": "bsl-analyzer.exe"
+      "save_as": "bsl-analyzer.exe",
+      "probe": ["bsl-analyzer.exe", "--version"]
     },
     {
       "name": "bsl-platform",
@@ -161,12 +163,12 @@
     {
       "name": "vanessa-automation",
       "purpose": "Vanessa Automation — движок сценариев .feature в клиенте 1С (харнесс передаёт его vrunner ключом --bddrunner-path; add 6.9.5 не разбирает режим совместимости «Не использовать» и английские конфигурации)",
-      "version": "1.2.043.47",
+      "version": "1.2.043.54",
       "license": "BSD-3-Clause",
       "repo": "Pr-Mex/vanessa-automation",
-      "asset": "vanessa-automation-single.1.2.043.47.zip",
-      "url": "https://github.com/Pr-Mex/vanessa-automation/releases/download/1.2.043.47/vanessa-automation-single.1.2.043.47.zip",
-      "sha256": "824285bfb3efce589defc19fe60b211ef1001646ceb11a541251e89784f17b21",
+      "asset": "vanessa-automation-single.1.2.043.54.zip",
+      "url": "https://github.com/Pr-Mex/vanessa-automation/releases/download/1.2.043.54/vanessa-automation-single.1.2.043.54.zip",
+      "sha256": "93c090a3e577db45fa101c5abd5f75cef5299a65131bb3d9f52c280e97fc0982",
       "kind": "zip",
       "extract": [
         "vanessa-automation-single.epf"

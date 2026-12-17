@@ -1,7 +1,5 @@
-// Мод «спросить вместо запрета» (М-2): отказ барьера guard-destructive с пометкой «Если это осознанное решение — выполни вручную сам»
-// мод показывает владельцу окном вариантов; только явное «Разрешить один раз» снимает этот отказ для этого вызова (ADR-0010).
-// Окно — только если все отказы команды из списка и команда видна целиком (ADR-0011).
-// Модуль плагина один (hooks.json): подключается из status-band.tsx.
+// Мод «спросить вместо запрета»: отказ guard-destructive с пометкой «выполни вручную сам» показывает владельцу окном вариантов,
+// «Разрешить один раз» снимает его для этого вызова. Подключается из status-band.tsx: модуль плагина один.
 import type { EngineInterface, On, PreToolUseResult } from 'claude-code'
 
 import { runPython } from './run-python'
@@ -11,12 +9,12 @@ export const ASK_PREFIX = 'Барьер guard-destructive отклонил ко�
 export const DENY_LABEL = 'Отказать (Рекомендую)'
 export const ALLOW_LABEL = 'Разрешить один раз'
 
-// Тексты отказа guard-destructive.py, которые мод узнаёт; contour-tests §73 сверяет их с самим барьером
+// Тексты отказа guard-destructive.py, которые мод узнаёт; contour-tests сверяет их с самим барьером
 export const GUARD_HEAD = 'Заблокировано до-исполнительным барьером (guard-destructive): '
 export const GUARD_TAIL = 'Если это осознанное решение — выполни вручную сам; агент деструктив не запускает.'
-// префикс вложенной команды — по шаблону: перечень в скобках барьер дополняет (с 30.10.2026 — «heredoc в исполнитель»)
+// префикс вложенной команды — шаблоном: перечень в скобках барьер дополняет
 const INNER = /^команда внутри другой \([^)]*\) — /
-// приставка движка у отказа командного хука (живая проба 30.10.2026): без её снятия мод не узнавал ни одного отказа
+// приставка движка у отказа командного хука: без её снятия мод не узнаёт ни одного отказа
 const ENGINE_PREFIX = /^PreToolUse:\w+ hook error: /
 
 /** Причины барьера, о которых можно спросить: локальное удаление файлов и правка истории git. Остальные — всегда отказ. */
@@ -28,7 +26,7 @@ export const ASKABLE: readonly string[] = [
   'git gc --prune=now', 'git update-ref -d', 'рекурсивное удаление в коде интерпретатора',
 ]
 
-/** Никогда не спрашивать (решение владельца 30.10.2026): по тексту команды, поверх причины барьера. */
+/** Никогда не спрашивать: по тексту команды, поверх причины барьера. */
 const NEVER: ReadonlyArray<readonly [string, RegExp]> = [
   ['секреты', /\.env\b|\.pem\b|\.key\b|\bid_(rsa|ed25519|ecdsa|dsa)\b|_(rsa|ed25519|ecdsa|dsa)\b|\.?pgpass|[\\/]secrets?[\\/]|[\\/]?\.ssh\b|credential|\.npmrc\b|\.pypirc\b|[\\/]\.(aws|azure|kube|gnupg)\b|token|secret|passw|парол/i],
   ['плагин, хуки, разрешения и настройки', /\.claude|settings(\.local)?\.json|managed-settings|disableAllHooks|permission|\bhooks?\b|\bplugins?\b|CLAUDE_PLUGIN|hooksPath|--no-verify|consent/i],
@@ -49,8 +47,7 @@ const COMMAND_MAX = 300
 const BARRIER = '/hooks/guard-destructive.py'
 const SWEEP_MS = 15_000
 
-/** Причина отказа барьера, если отказ — его, целиком и с пометкой «выполни вручную сам»; иначе null. Первая строка отказа —
- *  только текст барьера (команда стоит ниже, в строке «Сегмент:»/«Команда:»), поэтому командой причину не подделать. */
+/** Причина отказа барьера или null; берётся из первой строки — там только текст барьера, командой её не подделать. */
 export function guardReason (deny: string): string | null {
   const t = deny.trim().replace(ENGINE_PREFIX, '')
   if (!t.startsWith(GUARD_HEAD) || !t.endsWith(GUARD_TAIL) || t.split(GUARD_HEAD).length !== 2) return null
@@ -73,14 +70,13 @@ export function masked (command: string): string {
   return MASKS.reduce((s, [re, to]) => s.replace(re, to), command.replace(/\s+/g, ' ').trim())
 }
 
-/** Одиночный & вне кавычек: барьер режет команду по ; | && || и переводу строки, и вторая команда осталась бы в тени первой.
- *  Перенаправления (2>&1, &>) и оператор вызова PowerShell в начале команды (& 'C:\x.exe') — не разделитель. */
+/** Одиночный & вне кавычек: барьер по нему не режет, вторая команда осталась бы в тени; 2>&1, &> и & вызова — не в счёт. */
 export function hasBareAmp (command: string): boolean {
   const t = command.replace(/"[^"]*"|'[^']*'/g, '""').replace(/\d*>&\d*|&>>?|&&/g, ' ')
   return /[^\s;|&(][ \t]*&/.test(t)
 }
 
-/** Почему окно не покажет всё, что выполнится; null — покажет. Владелец разрешает только то, что видит (ADR-0011). */
+/** Почему окно не покажет всё, что выполнится; null — покажет. Владелец разрешает только то, что видит. */
 export function unseen (command: string): string | null {
   if (masked(command).length > COMMAND_MAX) return 'команда длиннее окна'
   return hasBareAmp(command) ? 'одиночный & между командами' : null
@@ -119,8 +115,7 @@ async function journal ($: EngineInterface, decision: Decision, reason: string, 
   } catch {}
 }
 
-/** Все отказы барьера по команде целиком (guard-destructive.py --all-reasons): причины для окна или null — как у askableReasons,
- *  а ещё при сбое запуска. */
+/** Все отказы барьера по команде целиком (--all-reasons): причины для окна или null, в том числе при сбое запуска. */
 async function sweep ($: EngineInterface, tool: string, input: unknown): Promise<string[] | null> {
   try {
     const out = await runPython((argv, init) => $.process.run(argv, init), [$.plugin.root + BARRIER, '--all-reasons'], {
@@ -133,7 +128,7 @@ async function sweep ($: EngineInterface, tool: string, input: unknown): Promise
   }
 }
 
-// Вызовы Bash/PowerShell основного агента: окно — только им; помощник получает отказ, как раньше
+// Вызовы Bash/PowerShell основного агента: окно — только им; помощник получает отказ
 const MAIN = new Set<string>()
 
 export function serveAskGuard (on: On) {
@@ -173,7 +168,7 @@ export function serveAskGuard (on: On) {
         return r
       }
     } catch {}
-    // барьер выходит на первом совпадении: снять отказ можно, только если все отказы этой команды — из списка (ADR-0011)
+    // барьер выходит на первом совпадении: снять отказ можно, только если все отказы этой команды — из списка
     const reasons = await sweep($, tool, input)
     if (reasons === null) {
       await journal($, 'never', reason, command, 'в команде есть отказ, о котором спросить нельзя, или сверка не удалась')

@@ -1,30 +1,9 @@
-"""gen-portfolio.py — портфель доработок docs-project/pipeline.md из карточек и перевод стадии карточки (/ones-core:plan).
+"""Портфель доработок docs-project/pipeline.md из карточек и перевод стадии карточки (/ones-core:plan).
+Выход стадии считает тот же код, что у хука lint-project-docs; коды выхода: 0 — сделано, 1 — отказ, 2 — ошибка вызова.
 
-Карточка — док docs-project/**/<слаг>.md с полем «Стадия:» в шапке (customization-pipeline). Чего не хватает выходу её
-стадии, считает тот же код, что у хука lint-project-docs (stage_exit_missing), — портфель, подсказка хука и перевод
-стадии не расходятся.
-
-Запуск (корень проекта — --root, иначе CLAUDE_PROJECT_DIR, иначе текущая папка):
-    python gen-portfolio.py                           — пересобрать docs-project/pipeline.md и напечатать его
-    python gen-portfolio.py --check                   — ничего не пишет; код 1, если файл разошёлся с карточками
-    python gen-portfolio.py --card <путь> --exit-ok   — код 0, если выход текущей стадии карточки готов; иначе 1 и перечень
-    python gen-portfolio.py --json                    — только чтение: портфель JSON (ASCII) для панели «Доработка» и
-                                                        инструмента work_status — карточки, стадия, чего не хватает, строки
-                                                        матрицы по статусам, сверка портфеля с файлом; без docs-project — docs: false
-    python gen-portfolio.py new <направление> <слаг> <название…>
-                                                      — карточка из шаблона card-template.md (стадия request), строка в INDEX.md
-    python gen-portfolio.py move <слаг> <стадия> [--reason "<причина>"]
-                                                      — вперёд: на одну стадию и только при готовом выходе текущей; назад —
-                                                        только с причиной; переход пишется в «История стадий» карточки
-    python gen-portfolio.py close <слаг> --reason "<причина>"
-                                                      — закрыть с отказом: стадия done, в шапке «Итог: отказ — причина»,
-                                                        запись в «История стадий»; причина обязательна
-Карточки — по тому же правилу, что у хука (card_path): docs-project/, кроме журналов, ADR, портфеля и оглавления.
-Пишет: docs-project/pipeline.md (UTF-8 без BOM, LF), строки в docs-project/INDEX.md; new — карточку; move и close — поля
-шапки и «История стадий» карточки. После new, move и close портфель пересобирается. --check и --json не пишут ничего.
-Коды выхода: 0 — сделано, совпадает или выход готов; 1 — отказ (выход не готов, портфель разошёлся, возврат без причины,
-слаг занят, стадия вне словаря); 2 — ошибка вызова (нет docs-project, неверное имя, нет шаблона).
+    python gen-portfolio.py [--root <папка>] [--check | --json | --card <путь> --exit-ok | new … | move … | close …]
 """
+
 import argparse
 import difflib
 import importlib.util
@@ -38,17 +17,25 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TEMPLATE = os.path.join(HERE, 'card-template.md')
 PORTFOLIO = 'pipeline.md'
 MARK = 'собирается генератором, руками не править'
-NAMES = {'request': 'заявка', 'analysis': 'разбор и ТЗ', 'slicing': 'план срезов', 'build': 'реализация',
-         'acceptance': 'приёмка', 'done': 'слияние и закрытие'}
-SLUG = r'[a-z0-9]+(?:-[a-z0-9]+)*'   # file-and-folder-names: латиница строчными через дефис
-STAGE_LINE = r'^([ \t]*(?:[-*][ \t]+)?\**[ \t]*Стадия[ \t]*\**[ \t]*:)(.*)$'   # то же поле, что card_field хука
-L = None   # хук lint-project-docs: card_field, stage_key, stage_exit_missing, STAGES
+NAMES = {
+    'request': 'заявка',
+    'analysis': 'разбор и ТЗ',
+    'slicing': 'план срезов',
+    'build': 'реализация',
+    'acceptance': 'приёмка',
+    'done': 'слияние и закрытие',
+}
+SLUG = r'[a-z0-9]+(?:-[a-z0-9]+)*'  # file-and-folder-names: латиница строчными через дефис
+STAGE_LINE = r'^([ \t]*(?:[-*][ \t]+)?\**[ \t]*Стадия[ \t]*\**[ \t]*:)(.*)$'  # то же поле, что card_field хука
+L = None  # хук lint-project-docs: card_field, stage_key, stage_exit_missing, STAGES
 
 
 def load_lint():
     """Проверки карточки — из хука lint-project-docs (в плагине и в мастере он лежит в ../../hooks)."""
     sys.dont_write_bytecode = True
-    spec = importlib.util.spec_from_file_location('lint_project_docs', os.path.join(HERE, '..', '..', 'hooks', 'lint-project-docs.py'))
+    spec = importlib.util.spec_from_file_location(
+        'lint_project_docs', os.path.join(HERE, '..', '..', 'hooks', 'lint-project-docs.py')
+    )
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -78,8 +65,17 @@ def cards(docs):
             if raw is None:
                 continue
             h1 = re.search(r'^#[ \t]+(.+?)[ \t#]*$', body, re.M)
-            out.append({'rel': rel, 'path': os.path.join(d, f), 'body': body, 'raw': raw, 'key': L.stage_key(raw),
-                        'title': h1.group(1).strip() if h1 else f[:-3], 'next': L.card_field(body, 'Следующий шаг')})
+            out.append(
+                {
+                    'rel': rel,
+                    'path': os.path.join(d, f),
+                    'body': body,
+                    'raw': raw,
+                    'key': L.stage_key(raw),
+                    'title': h1.group(1).strip() if h1 else f[:-3],
+                    'next': L.card_field(body, 'Следующий шаг'),
+                }
+            )
     return out
 
 
@@ -103,17 +99,24 @@ def ordered(docs):
 def portfolio(docs):
     """Текст портфеля: строка на карточку, по стадии конвейера, внутри стадии — по пути."""
     cs = ordered(docs)
-    lines = ['# Портфель доработок', '',
-             '> Этот файл %s: его пишет `gen-portfolio.py` (команда `/ones-core:plan`) из карточек `docs-project/**/*.md` '
-             'с полем «Стадия:»; ручную правку ловит `gen-portfolio.py --check`. Стадии и их выходы — справочник '
-             '`customization-pipeline`.' % MARK, '']
+    lines = [
+        '# Портфель доработок',
+        '',
+        '> Этот файл %s: его пишет `gen-portfolio.py` (команда `/ones-core:plan`) из карточек `docs-project/**/*.md` '
+        'с полем «Стадия:»; ручную правку ловит `gen-portfolio.py --check`. Стадии и их выходы — справочник '
+        '`customization-pipeline`.' % MARK,
+        '',
+    ]
     if not cs:
         lines.append('Доработок нет — карточку заводит `/ones-core:plan new <направление> <слаг> <название>`.')
     else:
         lines += ['| Доработка | Стадия | Следующий шаг | Чего не хватает |', '|---|---|---|---|']
         for c in cs:
-            stage = '`%s` — %s' % (c['key'], 'закрыто с отказом' if L.rejected(c['body']) else NAMES[c['key']]) \
-                if c['key'] in NAMES else '«%s» — вне словаря' % c['raw']
+            stage = (
+                '`%s` — %s' % (c['key'], 'закрыто с отказом' if L.rejected(c['body']) else NAMES[c['key']])
+                if c['key'] in NAMES
+                else '«%s» — вне словаря' % c['raw']
+            )
             link = '[%s](%s)' % (cell(c['title']).replace(']', '\\]'), c['rel'].replace(' ', '%20'))
             lines.append('| %s | %s | %s | %s |' % (link, cell(stage), cell(c['next']), cell('; '.join(missing(c)))))
     return '\n'.join(lines) + '\n'
@@ -135,15 +138,29 @@ def matrix_counts(body):
 
 
 def as_json(docs):
-    """Портфель для панели «Доработка» и инструмента work_status — только чтение: порядок и «чего не хватает» те же, что
-    в pipeline.md; portfolio — сверка файла портфеля с карточками (absent, in-sync, stale), как у --check."""
+    """Портфель JSON для панели «Доработка» и work_status — только чтение; portfolio — сверка файла с карточками, как у --check."""
     cs = ordered(docs)
     path = os.path.join(docs, PORTFOLIO)
     state = 'absent' if not os.path.isfile(path) else ('in-sync' if read(path) == portfolio(docs) else 'stale')
-    return {'docs': True, 'portfolio': state, 'cards': [
-        {'rel': c['rel'], 'title': c['title'], 'key': c['key'], 'raw': c['raw'], 'stage': NAMES.get(c['key']), 'next': c['next'],
-         'rejected': L.rejected(c['body']), 'missing': missing(c), 'matrix': matrix_counts(c['body']),
-         'mtime': os.path.getmtime(c['path'])} for c in cs]}
+    return {
+        'docs': True,
+        'portfolio': state,
+        'cards': [
+            {
+                'rel': c['rel'],
+                'title': c['title'],
+                'key': c['key'],
+                'raw': c['raw'],
+                'stage': NAMES.get(c['key']),
+                'next': c['next'],
+                'rejected': L.rejected(c['body']),
+                'missing': missing(c),
+                'matrix': matrix_counts(c['body']),
+                'mtime': os.path.getmtime(c['path']),
+            }
+            for c in cs
+        ],
+    }
 
 
 def ensure_index(docs, rel, name, desc):
@@ -157,7 +174,7 @@ def ensure_index(docs, rel, name, desc):
     if not sec:
         text = text.rstrip('\n') + '\n\n## Доработки\n' + line + '\n'
     else:
-        nxt = re.search(r'^#{1,2}[ \t]', text[sec.end():], re.M)
+        nxt = re.search(r'^#{1,2}[ \t]', text[sec.end() :], re.M)
         end = sec.end() + nxt.start() if nxt else len(text)
         tail = text[end:]
         text = text[:end].rstrip('\n') + '\n' + line + '\n' + ('\n' + tail if tail else '')
@@ -167,7 +184,12 @@ def ensure_index(docs, rel, name, desc):
 def build(docs):
     text = portfolio(docs)
     write(os.path.join(docs, PORTFOLIO), text)
-    ensure_index(docs, PORTFOLIO, 'pipeline', 'портфель доработок: стадия, следующий шаг и чего не хватает каждой карточке (%s)' % MARK)
+    ensure_index(
+        docs,
+        PORTFOLIO,
+        'pipeline',
+        'портфель доработок: стадия, следующий шаг и чего не хватает каждой карточке (%s)' % MARK,
+    )
     return text
 
 
@@ -184,10 +206,15 @@ def check(docs):
     if have == want:
         print('[ OK ] портфель docs-project/%s совпадает с карточками' % PORTFOLIO)
         return 0
-    print('[FAIL] портфель docs-project/%s разошёлся с карточками (правлен руками или не пересобран) — пересобери: '
-          'python gen-portfolio.py' % PORTFOLIO)
-    diff = [ln for ln in difflib.unified_diff(have.split('\n'), want.split('\n'), 'в файле', 'из карточек', n=0, lineterm='')
-            if ln[:1] in '+-' and not ln.startswith(('+++', '---'))]
+    print(
+        '[FAIL] портфель docs-project/%s разошёлся с карточками (правлен руками или не пересобран) — пересобери: '
+        'python gen-portfolio.py' % PORTFOLIO
+    )
+    diff = [
+        ln
+        for ln in difflib.unified_diff(have.split('\n'), want.split('\n'), 'в файле', 'из карточек', n=0, lineterm='')
+        if ln[:1] in '+-' and not ln.startswith(('+++', '---'))
+    ]
     for ln in diff[:6]:
         print('       ' + ln[:200])
     return 1
@@ -220,20 +247,31 @@ def exit_ok(path):
 
 def new_card(docs, direction, slug, title):
     if not re.fullmatch(SLUG, direction) or not re.fullmatch(SLUG, slug):
-        print('направление и слаг — латиница строчными через дефис (file-and-folder-names): «%s», «%s»' % (direction, slug), file=sys.stderr)
+        print(
+            'направление и слаг — латиница строчными через дефис (file-and-folder-names): «%s», «%s»'
+            % (direction, slug),
+            file=sys.stderr,
+        )
         return 2
     if direction == 'adr':
-        print('adr — служебная папка решений (decision-records-and-glossary), карточка там не заводится: выбери направление', file=sys.stderr)
+        print(
+            'adr — служебная папка решений (decision-records-and-glossary), карточка там не заводится: выбери направление',
+            file=sys.stderr,
+        )
         return 2
-    title = ' '.join(title.split())   # перевод строки в названии подставил бы в шапку своё поле «Стадия:»
+    title = ' '.join(title.split())  # перевод строки в названии подставил бы в шапку своё поле «Стадия:»
     if not title:
         print('нет названия доработки', file=sys.stderr)
         return 2
     if not os.path.isfile(TEMPLATE):
         print('нет шаблона карточки %s' % TEMPLATE, file=sys.stderr)
         return 2
-    taken = [os.path.relpath(os.path.join(d, f), docs).replace('\\', '/') for d, _, fs in os.walk(docs) for f in fs
-             if f.lower() == slug + '.md']
+    taken = [
+        os.path.relpath(os.path.join(d, f), docs).replace('\\', '/')
+        for d, _, fs in os.walk(docs)
+        for f in fs
+        if f.lower() == slug + '.md'
+    ]
     if taken:
         print('слаг «%s» уже занят: docs-project/%s — у карточки слаг свой' % (slug, taken[0]))
         return 1
@@ -247,14 +285,14 @@ def new_card(docs, direction, slug, title):
 
 
 def set_stage(body, key):
-    """Новый ключ в поле «Стадия:» шапки: меняется только первое слово-ключ (его читает stage_key), обрамление (**, `)
-    и хвост после ключа остаются."""
+    """Новый ключ в поле «Стадия:» шапки: меняется только первое слово (его читает stage_key), обрамление и хвост остаются."""
     top_end = re.search(r'^##[ \t]', body, re.M)
     cut = top_end.start() if top_end else len(body)
 
     def repl(f):
         v = re.match(r'([\s*`]*)([\w-]+)(.*)$', f.group(2))
         return f.group(1) + (v.group(1) + key + v.group(3) if v else ' ' + key)
+
     return re.sub(STAGE_LINE, repl, body[:cut], count=1, flags=re.M | re.I) + body[cut:]
 
 
@@ -265,12 +303,14 @@ def set_result(body, text):
     top = body[:cut]
     have = re.search(r'^([ \t]*(?:[-*][ \t]+)?\**[ \t]*Итог[ \t]*\**[ \t]*:)(.*)$', top, re.M | re.I)
     if have:
-        close = re.match(r'\**', have.group(2)).group(0)   # «**Итог:** …»: выделение закрывается после двоеточия, оно в значении поля
-        return top[:have.start(2)] + close + ' ' + text + top[have.end(2):] + body[cut:]
+        close = re.match(r'\**', have.group(2)).group(
+            0
+        )  # «**Итог:** …»: выделение закрывается после двоеточия, оно в значении поля
+        return top[: have.start(2)] + close + ' ' + text + top[have.end(2) :] + body[cut:]
     st = re.search(STAGE_LINE, top, re.M | re.I)
     close = re.match(r'\**', st.group(2)).group(0)
     line = re.sub(r'Стадия', 'Итог', st.group(1), count=1, flags=re.I) + close + ' ' + text
-    return top[:st.end()] + '\n' + line + top[st.end():] + body[cut:]
+    return top[: st.end()] + '\n' + line + top[st.end() :] + body[cut:]
 
 
 def add_history(body, line):
@@ -278,11 +318,11 @@ def add_history(body, line):
     sec = re.search(r'^##[ \t]+История стадий[ \t]*$', body, re.M)
     if not sec:
         return body.rstrip('\n') + '\n\n## История стадий\n\n' + line + '\n'
-    nxt = re.search(r'^#{1,2}[ \t]', body[sec.end():], re.M)
+    nxt = re.search(r'^#{1,2}[ \t]', body[sec.end() :], re.M)
     end = sec.end() + nxt.start() if nxt else len(body)
-    part, tail = body[sec.end():end].rstrip('\n'), body[end:]
+    part, tail = body[sec.end() : end].rstrip('\n'), body[end:]
     gap = '\n' if part.split('\n')[-1].startswith('- ') else '\n\n'
-    return body[:sec.end()] + part + gap + line + '\n' + ('\n' + tail if tail else '')
+    return body[: sec.end()] + part + gap + line + '\n' + ('\n' + tail if tail else '')
 
 
 def find_card(docs, ref):
@@ -292,7 +332,10 @@ def find_card(docs, ref):
     found = [c for c in cards(docs) if c['rel'][:-3] == ref or c['rel'][:-3].endswith('/' + ref)]
     if len(found) != 1:
         names = ', '.join(c['rel'][:-3] for c in (found or cards(docs))) or 'карточек нет'
-        print(('слаг «%s» неоднозначен — укажи <направление>/<слаг>: %s' if found else 'карточки «%s» нет; есть: %s') % (ref, names))
+        print(
+            ('слаг «%s» неоднозначен — укажи <направление>/<слаг>: %s' if found else 'карточки «%s» нет; есть: %s')
+            % (ref, names)
+        )
         return None
     return found[0]
 
@@ -307,7 +350,10 @@ def move(docs, ref, stage, reason):
         return 1
     cur = c['key']
     if cur not in L.STAGES:
-        print('в карточке ключ стадии «%s» вне словаря — сперва верни в поле «Стадия:» ключ, с которого карточка не уходила' % c['raw'])
+        print(
+            'в карточке ключ стадии «%s» вне словаря — сперва верни в поле «Стадия:» ключ, с которого карточка не уходила'
+            % c['raw']
+        )
         return 1
     ci, ti = L.STAGES.index(cur), L.STAGES.index(target)
     if ti == ci:
@@ -319,22 +365,34 @@ def move(docs, ref, stage, reason):
             return 1
         lost = L.stage_exit_missing(c['body'], cur)
         if lost:
-            print('перевод «%s» → «%s» отклонён: выход стадии «%s» не готов — не хватает:\n%s'
-                  % (cur, target, cur, '\n'.join('- ' + x for x in lost)))
+            print(
+                'перевод «%s» → «%s» отклонён: выход стадии «%s» не готов — не хватает:\n%s'
+                % (cur, target, cur, '\n'.join('- ' + x for x in lost))
+            )
             return 1
     elif not reason.strip():
-        print('назад («%s» → «%s») — только с причиной: --reason "<почему>"; причина записывается в карточку' % (cur, target))
+        print(
+            'назад («%s» → «%s») — только с причиной: --reason "<почему>"; причина записывается в карточку'
+            % (cur, target)
+        )
         return 1
-    line = '- %s · %s → %s%s' % (time.strftime('%d.%m.%Y'), cur, target, (' · причина: ' + ' '.join(reason.split())) if reason.strip() else '')
+    line = '- %s · %s → %s%s' % (
+        time.strftime('%d.%m.%Y'),
+        cur,
+        target,
+        (' · причина: ' + ' '.join(reason.split())) if reason.strip() else '',
+    )
     write(c['path'], add_history(set_stage(c['body'], target), line))
     build(docs)
-    print('стадия docs-project/%s: %s → %s; портфель пересобран. Обнови «Следующий шаг:» в карточке и пересобери портфель'
-          % (c['rel'], cur, target))
+    print(
+        'стадия docs-project/%s: %s → %s; портфель пересобран. Обнови «Следующий шаг:» в карточке и пересобери портфель'
+        % (c['rel'], cur, target)
+    )
     return 0
 
 
 def close(docs, ref, reason):
-    """Закрыть с отказом (решение владельца 29.10.2026): стадия done, «Итог: отказ — причина», запись в «История стадий»."""
+    """Закрыть с отказом: стадия done, «Итог: отказ — причина», запись в «История стадий»."""
     c = find_card(docs, ref)
     if c is None:
         return 1
@@ -359,12 +417,20 @@ def main():
             s.reconfigure(encoding='utf-8', errors='replace')
         except (AttributeError, ValueError):
             pass
-    ap = argparse.ArgumentParser(description='Портфель доработок docs-project/pipeline.md и стадии карточек (customization-pipeline).')
+    ap = argparse.ArgumentParser(
+        description='Портфель доработок docs-project/pipeline.md и стадии карточек (customization-pipeline).'
+    )
     ap.add_argument('--root', help='корень проекта (по умолчанию CLAUDE_PROJECT_DIR или текущая папка)')
-    ap.add_argument('--check', action='store_true', help='ничего не писать; код 1, если портфель разошёлся с карточками')
+    ap.add_argument(
+        '--check', action='store_true', help='ничего не писать; код 1, если портфель разошёлся с карточками'
+    )
     ap.add_argument('--card', help='путь карточки — вместе с --exit-ok')
     ap.add_argument('--exit-ok', action='store_true', help='код 0, если выход текущей стадии карточки --card готов')
-    ap.add_argument('--json', action='store_true', help='только чтение: портфель JSON для панели «Доработка» и инструмента work_status')
+    ap.add_argument(
+        '--json',
+        action='store_true',
+        help='только чтение: портфель JSON для панели «Доработка» и инструмента work_status',
+    )
     sub = ap.add_subparsers(dest='cmd')
     pn = sub.add_parser('new', help='завести карточку из шаблона со стадией request')
     pn.add_argument('direction', metavar='направление')
@@ -399,7 +465,10 @@ def main():
         print(json.dumps(as_json(docs) if os.path.isdir(docs) else {'docs': False, 'portfolio': 'absent', 'cards': []}))
         return 0
     if not os.path.isdir(docs):
-        print('нет папки docs-project в %s — это не корень проекта (папку заводит /ones-core:setup)' % root, file=sys.stderr)
+        print(
+            'нет папки docs-project в %s — это не корень проекта (папку заводит /ones-core:setup)' % root,
+            file=sys.stderr,
+        )
         return 2
     if args.cmd == 'new':
         return new_card(docs, args.direction, args.slug, ' '.join(args.title).strip())

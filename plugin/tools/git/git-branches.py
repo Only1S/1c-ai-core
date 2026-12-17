@@ -1,24 +1,9 @@
-r"""Обзор веток монорепо конфигурации: где стоит каждая ветка хаба и каждый клон-форк.
+r"""Обзор веток монорепо конфигурации: ветки хаба, их положение относительно main, клоны-форки с тем же origin и граф.
+Едет в плагин, поэтому tools/lib не подключает. Коды выхода: 0 — обзор; 1 — нет репозитория, origin или gitk; 2 — параметры.
 
-Отвечает на вопрос «как идут ветки»: ветки хаба, их положение относительно main, таблица
-«клон -> ветка -> впереди/позади» и граф. Config-agnostic: хаб — origin опорного клона, клоны —
-соседние папки с тем же origin; пути не захардкожены. Едет в плагин, поэтому tools/lib не подключает.
-Перевод tools/git/git-branches.ps1 (поведение и тексты 1:1).
-
-Запуск:
-    python git-branches.py                       — из корня любого клона: соседи ищутся автоматически
-    python git-branches.py --repo D:\GIT\<конфиг>-<форк>
-    python git-branches.py --no-fetch            — без обращения к хабу (быстро, данные могут устареть)
-    python git-branches.py --depth 30            — глубина графа (по умолчанию 20)
-    python git-branches.py --gui                 — открыть графический просмотрщик gitk (мышью, с историей)
-
-Опорный репозиторий: --repo, иначе текущая папка (если это корень клона), иначе корень рабочего
-дерева над ONEC_PROJECT_SRC (переменная манифеста проекта).
-Читает: опорный клон и соседние папки (родитель опорного и родитель клона из ONEC_PROJECT_SRC).
-Пишет: только ссылки origin/* опорного клона (git fetch origin --prune, если нет --no-fetch); --gui запускает gitk.
-Коды выхода: 0 — обзор выведен; 1 — git-репозиторий не найден, у него нет remote origin или gitk не запустился;
-2 — ошибка параметров командной строки. Прогресс и ошибки git идут в stderr как есть.
+    python git-branches.py [--repo D:\GIT\<конфиг>-<форк>] [--no-fetch] [--depth 20] [--gui]
 """
+
 import argparse
 import os
 import re
@@ -34,8 +19,7 @@ UNC_SHARE = re.compile(r'^\\\\[^\\]+\\[^\\]+$')
 
 
 def git_out(d, args):
-    """Строки вывода git; None — git не запустился или вернул ненулевой код.
-    stderr не перехватывается: прогресс и ошибки git идут прямо в консоль, как в прежней версии."""
+    """Строки вывода git; None — git не запустился или вернул ненулевой код; stderr идёт в консоль."""
     try:
         r = subprocess.run(['git', '-C', d] + list(args), stdout=subprocess.PIPE)
     except OSError:
@@ -56,7 +40,7 @@ def one(lines):
 
 
 def truthy(lines):
-    """Истинность вывода по правилам PowerShell: одна строка — по её непустоте, несколько — истина."""
+    """Истинность вывода: одна строка — по её непустоте, несколько — истина."""
     if not lines:
         return False
     return bool(lines[0]) if len(lines) == 1 else True
@@ -72,7 +56,7 @@ def u16len(t):
 
 
 def u16cut(t, n):
-    return t.encode('utf-16-le', 'surrogatepass')[:2 * n].decode('utf-16-le', 'replace')
+    return t.encode('utf-16-le', 'surrogatepass')[: 2 * n].decode('utf-16-le', 'replace')
 
 
 def pad(t, w):
@@ -99,7 +83,6 @@ def split_parent(p):
 def is_git_repo(d):
     if not os.path.exists(os.path.join(d, '.git')):
         return False
-    # хоть одна строка вывода (как «$null -ne» у прежней версии)
     return bool(git_out(d, ['rev-parse', '--git-dir']))
 
 
@@ -111,7 +94,7 @@ def work_tree_root(probe):
 
 
 def unique(items):
-    # порядок первого вхождения, с учётом регистра (как Select-Object -Unique)
+    # порядок первого вхождения, с учётом регистра
     out = []
     for x in items:
         if x not in out:
@@ -120,7 +103,7 @@ def unique(items):
 
 
 def list_dirs(root):
-    """Подпапки в порядке файловой системы; скрытые пропускаются (Get-ChildItem без -Force)."""
+    """Подпапки в порядке файловой системы; скрытые пропускаются."""
     try:
         with os.scandir(root) as it:
             entries = list(it)
@@ -171,7 +154,6 @@ def main():
     a = ap.parse_args()
     env_src = os.environ.get('ONEC_PROJECT_SRC')
 
-    # 1. Опорный репозиторий: параметр -> текущая папка -> манифест (ONEC_PROJECT_SRC)
     repo = a.repo
     if not repo:
         cand = os.getcwd()
@@ -183,7 +165,6 @@ def main():
         print('Не найден git-репозиторий. Укажите: git-branches.py --repo <путь к клону>')
         return 1
 
-    # 2. Хаб — из origin опорного клона
     hub = git_out(repo, ['remote', 'get-url', 'origin'])
     if not truthy(hub):
         print("У репозитория %s нет remote 'origin' — обзор веток хаба невозможен." % repo)
@@ -196,8 +177,7 @@ def main():
         print('    (fetch...)')
         git_out(repo, ['fetch', 'origin', '--prune', '--quiet'])
 
-    # 3. Клоны: соседи опорного + клон из манифеста; отбор по совпадению origin (без учёта регистра).
-    # Родитель берётся от полного пути: у «--repo .» прежняя версия получала пустой путь и падала.
+    # родитель — от полного пути: у «--repo .» иначе выходит пустой путь
     roots = [split_parent(os.path.abspath(repo))]
     if env_src:
         probe = work_tree_root(env_src)
@@ -216,12 +196,20 @@ def main():
                 clones.append(d)
     clones = unique(clones)
 
-    # 4. Ветки хаба
     print('')
     print('=== Ветки в хабе:')
-    refs = git_out(repo, ['for-each-ref', '--sort=-committerdate',
-                          '--format=%(refname:short)|%(objectname:short)|%(committerdate:short)|%(contents:subject)',
-                          'refs/remotes/origin']) or []
+    refs = (
+        git_out(
+            repo,
+            [
+                'for-each-ref',
+                '--sort=-committerdate',
+                '--format=%(refname:short)|%(objectname:short)|%(committerdate:short)|%(contents:subject)',
+                'refs/remotes/origin',
+            ],
+        )
+        or []
+    )
     for line in refs:
         p = line.split('|', 3)
         if is_origin_head(p[0]):
@@ -229,10 +217,11 @@ def main():
         subj = p[3] if len(p) >= 4 else ''
         if u16len(subj) > 48:
             subj = u16cut(subj, 48) + '...'
-        print('  %s %s %s  %s' % (pad(strip_origin(p[0]), 10), pad(p[1] if len(p) > 1 else '', 9),
-                                  p[2] if len(p) > 2 else '', subj))
+        print(
+            '  %s %s %s  %s'
+            % (pad(strip_origin(p[0]), 10), pad(p[1] if len(p) > 1 else '', 9), p[2] if len(p) > 2 else '', subj)
+        )
 
-    # 5. Кто относительно main
     main_ref = 'origin/main'
     if not truthy(git_out(repo, ['rev-parse', '--verify', main_ref])):
         main_ref = None
@@ -255,7 +244,6 @@ def main():
                 state = 'разошлась: своих %s, не хватает %s' % (s(ahead), s(behind))
             print('  %s %s' % (pad(strip_origin(ref), 10), state))
 
-    # 6. Клоны
     print('')
     print('=== Клоны (рабочие деревья):')
     for clone in clones:
@@ -278,17 +266,19 @@ def main():
                 sync = 'разошёлся: свои %s, не забрано %s' % (s(ahead), s(behind))
         print('  %s %s %s %s; %s' % (pad(os.path.basename(clone), 24), pad(branch, 8), pad(head, 9), sync, dirty_mark))
 
-    # 7. Граф
     print('')
     print('=== Граф (главные точки: где стоят ветки):')
-    graph = git_out(repo, ['log', '--graph', '--oneline', '--decorate', '--simplify-by-decoration',
-                           '--all', '-%d' % a.depth]) or []
+    graph = (
+        git_out(
+            repo, ['log', '--graph', '--oneline', '--decorate', '--simplify-by-decoration', '--all', '-%d' % a.depth]
+        )
+        or []
+    )
     for line in graph:
         print('  ' + (u16cut(line, 100) if u16len(line) > 100 else line))
     print('')
     print('Подсказка: линейная история = ветка вливалась fast-forward (отдельной линии не будет).')
 
-    # 8. Графический просмотрщик по запросу
     if a.gui:
         gitk = shutil.which('gitk')
         if not gitk:

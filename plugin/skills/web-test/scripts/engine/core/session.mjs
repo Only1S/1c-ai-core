@@ -1,4 +1,4 @@
-// web-test core/session v1.27 — Browser session lifecycle: connect/disconnect/attach/detach, multi-context registry.
+// web-test core/session v1.31 — Browser session lifecycle: connect/disconnect/attach/detach, multi-context registry.
 // Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import { chromium } from 'playwright';
@@ -18,6 +18,7 @@ import {
 import { closeModals } from './errors.mjs';
 import { stopRecording } from '../recording/capture.mjs';
 import { getPageState } from '../nav/navigation.mjs';
+import { resolveCreds } from './secrets.mjs';
 
 /**
  * Find the 1C browser extension in Chrome/Edge user profiles.
@@ -181,8 +182,8 @@ async function waitForClientOrStartupBlock(pg, url, timeout = INIT_TIMEOUT) {
 
 /**
  * Credentials of the single-session (connect) path, kept so that a repeated connect() on a live
- * browser logs in again instead of landing as the publication's user. In memory only and never
- * returned by the engine API — scripts cannot read them (same for slot.creds).
+ * browser logs in again instead of landing as the publication's user. Resolved plaintext, in
+ * memory only and never returned by the engine API — scripts cannot read it (same for slot.creds).
  */
 let connectCreds = null;
 
@@ -290,11 +291,12 @@ async function navigateTo(pg, url, creds) {
  * @param {object} [opts]
  * @param {string} [opts.extensionPath]  1C browser extension directory
  * @param {string} [opts.user]      log in as this infobase user instead of the publication's one
- * @param {string} [opts.password]  that user's password (omit for an empty one)
+ * @param {string} [opts.password]  that user's password (omit for an empty one; may be `secret://`)
  */
 export async function connect(url, { extensionPath, user, password } = {}) {
-  // Kept only once the login succeeded: a failure before it must not leak into the next connect().
-  const creds = user ? { user, password } : connectCreds;
+  // Resolve before ANY launch: a bad reference must fail without starting Chromium. Kept only
+  // once the login succeeded: a failure before it must not leak into the next connect().
+  const creds = user ? await resolveCreds({ user, password }) : connectCreds;
   if (!isConnected()) {
     const extPath = findExtension(extensionPath);
     if (extPath) {
@@ -480,8 +482,12 @@ function saveActiveSlot() {
   const slot = contexts.get(activeContextName);
   if (!slot) return;
   slot.page = page;
-  slot.sessionPrefix = sessionPrefix;
-  slot.seanceId = seanceId;
+  // a web page has no 1C seance: connect()'s listener on the 1C tab may fill the globals while it is
+  // active, and that seance must not be logged out as the web page's
+  if (!slot.web) {
+    slot.sessionPrefix = sessionPrefix;
+    slot.seanceId = seanceId;
+  }
   slot.highlightMode = highlightMode;
   // Note: `recorder`, `lastCaptions`, `lastRecordingDuration` are intentionally NOT
   // mirrored per-slot. A multi-context recording produces one continuous output file —
@@ -566,10 +572,23 @@ async function openAndSettle(name, url) {
   return await getPageState();
 }
 
+function contextError(name, e) {
+  const wrapped = new Error(`context "${name}": ${e.message}`);
+  if (e && e.code) wrapped.code = e.code;
+  return wrapped;
+}
+
 export async function createContext(name, url, { extensionPath, isolation = 'tab', user, password } = {}) {
   if (contexts.has(name)) {
+    // Resolve before touching the slot: a bad reference leaves the existing context intact.
+    let creds;
+    try {
+      creds = user ? await resolveCreds({ user, password }) : null;
+    } catch (e) {
+      throw contextError(name, e);
+    }
     await setActiveContext(name);
-    if (user) contexts.get(name).creds = { user, password };
+    if (creds) contexts.get(name).creds = creds;
     return await openAndSettle(name, url);
   }
 
@@ -578,6 +597,14 @@ export async function createContext(name, url, { extensionPath, isolation = 'tab
   }
   if (activeMode && activeMode !== isolation) {
     throw new Error(`createContext: cannot mix isolation modes — first context used "${activeMode}", "${name}" requested "${isolation}". Use the same mode for all contexts in one run.`);
+  }
+
+  // Resolve before launch: a bad reference must not leave a Chromium process behind.
+  let creds;
+  try {
+    creds = user ? await resolveCreds({ user, password }) : null;
+  } catch (e) {
+    throw contextError(name, e);
   }
 
   // First context: launch browser. Subsequent: reuse existing.
@@ -633,8 +660,8 @@ export async function createContext(name, url, { extensionPath, isolation = 'tab
     sessionPrefix: null,
     seanceId: null,
     highlightMode: false,
-    // Login of this slot (null — the publication's user); in memory only, reused on re-open.
-    creds: user ? { user, password } : null,
+    // Resolved login (null — the publication's user); in memory only, reused on re-open.
+    creds,
   };
   contexts.set(name, slot);
 
@@ -651,13 +678,48 @@ export async function setActiveContext(name) {
   // If a recording is active, flush the outgoing page's last frame so the gap is filled
   // up to the moment of the switch (avoids a "jump" in video time).
   if (recorder && recorder._flushFrames) recorder._flushFrames();
+  const fromRegistered = !!contexts.get(activeContextName)?.closeBy;
   saveActiveSlot();
   activateSlot(name);
+  // tabs of one window (registered pages): the switched-to tab comes forward — a background tab is not
+  // painted, its recording would freeze. The runner's own contexts keep their behaviour unless recorded.
+  if (recorder || fromRegistered || contexts.get(name).closeBy) { try { await page.bringToFront(); } catch {} }
   // If the recording is still alive (it lives across slots — we keep the same ffmpeg/output),
   // re-attach its screencast to the newly active page.
   if (recorder && recorder._attachPage) {
     await recorder._attachPage(page);
   }
+}
+
+/**
+ * Register an already open page as a context slot, without opening or settling it (web pages: engine/web).
+ * The first call after connect() registers the connect() page as `main` as well — with its seance, so
+ * setActiveContext('main') returns to 1C and disconnect() logs it out. The new slot is not activated.
+ * `closeBy`: how closeContext closes it ('page' — a tab in a shared context, 'context' — its own).
+ */
+export function registerPageContext(name, pg, { context, closeBy = 'page', web = false } = {}) {
+  if (contexts.has(name)) throw new Error(`Context "${name}" already exists`);
+  const adoptMain = contexts.size === 0 && page && !page.isClosed();
+  if (adoptMain && name === 'main') throw new Error('Context name "main" is the 1C page of the session — choose another name');
+  if (adoptMain) {
+    contexts.set('main', {
+      context: page.context(), page, sessionPrefix, seanceId, highlightMode, creds: connectCreds, closeBy: 'page',
+    });
+    setActiveContextName('main');
+  }
+  const slot = { context: context || pg.context(), page: pg, sessionPrefix: null, seanceId: null, highlightMode: false, creds: null, closeBy, web };
+  contexts.set(name, slot);
+  attachSessionListeners(pg, slot, name);
+}
+
+/** Pages of the other contexts (not the active one) that are still open. */
+export function otherContextPages() {
+  return [...contexts].filter(([n, s]) => n !== activeContextName && s.page && !s.page.isClosed()).map(([, s]) => s.page);
+}
+
+/** Names of the slots registered as web pages (registerPageContext web:true). */
+export function listWebContexts() {
+  return [...contexts].filter(([, s]) => s.web).map(([n]) => n);
 }
 
 export function listContexts() {
@@ -690,7 +752,9 @@ export async function closeContext(name) {
   }
   const slot = contexts.get(name);
   await logoutSlot(slot);
-  if (activeMode === 'tab') {
+  if (slot.closeBy) {   // a slot that says how (registerPageContext)
+    try { await (slot.closeBy === 'page' ? slot.page.close() : slot.context.close()); } catch {}
+  } else if (activeMode === 'tab') {
     try { await slot.page.close(); } catch {}
   } else {
     try { await slot.context.close(); } catch {}
@@ -940,8 +1004,9 @@ export async function abortContext(name, { logoutMs = 3000, closeMs = 5000, park
 
   // ── Close. runBeforeUnload:false is what survives a wedged renderer: the browser process
   // tears the target down instead of asking the page's JS to agree.
-  if (activeMode === 'tab') {
-    // tab mode: slot.context IS the shared browser — closing it would kill every context.
+  if (slot.closeBy === 'page' || (!slot.closeBy && activeMode === 'tab')) {
+    // a registered tab (registerPageContext) shares its context with other slots, and in tab mode
+    // slot.context IS the shared browser — closing the context would kill every slot.
     const c = await softDeadline(slot.page.close({ runBeforeUnload: false }), closeMs, 'page.close');
     if (c.ok) out.closed = 'page';
   } else {

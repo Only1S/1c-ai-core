@@ -3,14 +3,16 @@
 Использование:
   python import-check.py --repo <репозиторий слияния> [--rev <ревизия>] [--work <каталог>] [--ibcmd <путь>] [--v8 <1cv8.exe>]
                          [--modes ThinClient,Server] [--check-config] [--baseline <import-report.json>]
-                         [--keep-db] [--skip-checks] [--dry-run]
+                         [--extended-check] [--keep-db] [--skip-checks] [--dry-run]
 
 Шаги — отдельными запусками, стоп на первом провале (designer-batch-runs):
   1. выгрузка индекса (результат слияния после git add) или ревизии --rev в <запуск>/xml — без checkout в репозитории;
   2. ibcmd infobase create — пустая файловая база в <запуск>/ib (свои --data и --db-path, рабочие базы не трогаются);
   3. ibcmd config import — полная загрузка XML (здесь ломается импорт на первом сломанном файле);
   4. 1cv8 DESIGNER /CheckModules <режимы> с /Out и /DumpResult — синтаксический контроль модулей;
-  5. по --check-config — 1cv8 DESIGNER /CheckConfig -ConfigLogIntegrity -IncorrectReferences.
+  5. по --check-config — 1cv8 DESIGNER /CheckConfig -ConfigLogIntegrity -IncorrectReferences (модули этим ключам не
+     проверяются — это делает шаг 4); с --extended-check — ещё контексты --modes и -HandlersExistence -EmptyHandlers
+     -UnreferenceProcedures -ExtendedModulesCheck (замечания поставщика отсекает --baseline).
 Вердикт шага конфигуратора — по коду возврата (0 — успех, 1 — ошибка, 101 — найдены ошибки), по числу в /DumpResult и по
 журналу /Out этого запуска (нет журнала — шаг не пройден). --baseline — отчёт такого же прогона по новому релизу
 (--rev vendor-<версия>): совпавшие строки журнала помечаются «унаследовано от поставщика».
@@ -35,6 +37,8 @@ from release_xml import export_tree, find_ibcmd, git  # noqa: E402
 MODES = ('ThinClient', 'WebClient', 'MobileClient', 'MobileAppClient', 'MobileClientStandalone', 'Server', 'MobileAppServer',
          'ExternalConnection', 'ThickClientOrdinaryApplication')   # ключи /CheckModules — 1c-platform-kb, its-docs adm-pr07 p2
 DESIGNER_CODES = {0: 'успех', 1: 'ошибка', 101: 'найдены ошибки'}
+# расширенная проверка конфигурации (зонд 06.12.2026 на 8.3.27.2214: ловит и пустые обработчики модуля приложения)
+EXTENDED_KEYS = ('HandlersExistence', 'EmptyHandlers', 'UnreferenceProcedures', 'ExtendedModulesCheck')
 MODULE_LINE = re.compile(r'\{[^}]+\}')   # строка с местом в модуле; формат журнала живым запуском не подтверждён
 
 
@@ -84,6 +88,8 @@ def main():
     ap.add_argument('--v8', help='путь к 1cv8.exe (по умолчанию — рядом с ibcmd)')
     ap.add_argument('--modes', default='ThinClient,Server', help='режимы /CheckModules через запятую (по умолчанию ThinClient,Server)')
     ap.add_argument('--check-config', action='store_true', help='ещё /CheckConfig -ConfigLogIntegrity -IncorrectReferences')
+    ap.add_argument('--extended-check', action='store_true',
+                    help='к --check-config — контексты режимов и %s' % ' '.join('-' + k for k in EXTENDED_KEYS))
     ap.add_argument('--baseline', help='import-report.json прогона по новому релизу — совпавшие строки журнала не считаются новыми')
     ap.add_argument('--keep-db', action='store_true', help='не удалять временную базу')
     ap.add_argument('--skip-checks', action='store_true', help='не требовать свежий check-report.json без ошибок')
@@ -156,7 +162,12 @@ def main():
             q(v8x), q(db), batch, q(log), q(res))
         return line, log, res
     cm_line, cm_log, cm_res = designer('/CheckModules ' + ' '.join('-' + m for m in modes), 'check-modules')
-    cc_line, cc_log, cc_res = designer('/CheckConfig -ConfigLogIntegrity -IncorrectReferences', 'check-config')
+    # одни ключи целостности модули не проверяют («Ошибок не обнаружено» при сломанном модуле, зонд 06.12.2026) — модули
+    # проверяет шаг /CheckModules; --extended-check добавляет контексты режимов и расширенные проверки (пустые обработчики и др.)
+    cc_keys = '-ConfigLogIntegrity -IncorrectReferences'
+    if a.extended_check:
+        cc_keys += ' ' + ' '.join('-' + m for m in modes) + ' ' + ' '.join('-' + k for k in EXTENDED_KEYS)
+    cc_line, cc_log, cc_res = designer('/CheckConfig ' + cc_keys, 'check-config')
     plan = [('выгрузка %s в каталог' % ('ревизии ' + a.rev if a.rev else 'индекса'), 'git checkout-index → ' + xml_dir),
             ('пустая файловая база', subprocess.list2cmdline([ibc, 'infobase', 'create'] + ib_args + ['--create-database'])),
             ('импорт XML', subprocess.list2cmdline([ibc, 'config', 'import'] + ib_args + [xml_dir])),

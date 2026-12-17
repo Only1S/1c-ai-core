@@ -151,6 +151,8 @@ and `module` examples. Take the real module and method names from
 `bsp_api.py modules`, `bsp_api.py module <EnglishModule>`, the doc comment
 or code-index. Do not state that a method is absent until you have listed
 the English module.
+Status strings differ too: a successful long operation reports "Completed2",
+not "Completed" (ones-core patch; see references/longs-and-jobs.md).
 
 A text search of subsystem XML can locate a common-module reference, but
 assigning Catalog/Document objects to a subsystem requires parsing its

@@ -1,10 +1,10 @@
-// web-test cli/commands/test v1.12 — regression test runner
+// web-test cli/commands/test v1.14 — regression test runner
 // Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 import { existsSync, writeFileSync, mkdirSync, renameSync, copyFileSync, unlinkSync } from 'fs';
 import { resolve, dirname, basename, relative } from 'path';
 import * as browser from '../../browser.mjs';
 import { out, die, elapsed, slugify, formatDuration, interpolate, printSteps, softDeadline } from '../util.mjs';
-import { buildContext, buildScopedContext, setErrorShotDir } from '../exec-context.mjs';
+import { buildContext, buildScopedContext, setErrorShotDir, setErrorShotsDisabled } from '../exec-context.mjs';
 import { createAssertions } from '../test-runner/assertions.mjs';
 import { buildSeverityIndex } from '../test-runner/severity.mjs';
 import { writeAllure, buildJUnit, syncAllureExtras } from '../test-runner/reporters.mjs';
@@ -211,10 +211,11 @@ export async function cmdTest(rawArgs) {
     : (opts.report && !reportToStdout ? dirname(resolve(opts.report)) : suiteRoot);
   if (opts.screenshot !== 'off') {
     try { mkdirSync(reportDir, { recursive: true }); } catch {}
-    // 1C-error screenshots (taken inside the action wrapper) default to a single
-    // fixed file at the skill root — outside reportDir and shared by every test.
-    // Point them at reportDir so each failure keeps its own attachable file.
+    // 1C-error screenshots (taken inside the action wrapper) go to the session/run state dir
+    // by default; point them at reportDir so each failed test keeps its own attachable file.
     setErrorShotDir(reportDir);
+  } else {
+    setErrorShotsDisabled(true);
   }
 
   // Discover test files
@@ -395,7 +396,7 @@ export async function cmdTest(rawArgs) {
   function recordSkipped(t) {
     const reason = typeof t.skip === 'string' ? t.skip : '';
     W.write(`  ○ ${t.name}${reason ? ` (skip: ${reason})` : ' (skip)'}\n`);
-    recordResult({ name: t.name, file: t.file, tags: t.tags, contexts: declaredContextsOf(t), status: 'skipped', duration: 0, attempts: 0, steps: [], output: '', error: null, screenshot: null });
+    recordResult({ name: t.name, file: t.file, tags: t.tags, param: t.param, contexts: declaredContextsOf(t), status: 'skipped', duration: 0, attempts: 0, steps: [], output: '', error: null, screenshot: null });
     skipCount++;
   }
 
@@ -586,7 +587,7 @@ export async function cmdTest(rawArgs) {
       } catch (e) {
         W.write(`  ✗ ${t.name} (context setup failed: ${e.message})\n`);
         flushDiag();
-        recordResult({ name: t.name, file: t.file, tags: t.tags, contexts: declaredContexts, status: 'failed', duration: 0, attempts: 0, steps: [], output: '', error: { message: e.message }, screenshot: null });
+        recordResult({ name: t.name, file: t.file, tags: t.tags, param: t.param, contexts: declaredContexts, status: 'failed', duration: 0, attempts: 0, steps: [], output: '', error: { message: e.message }, screenshot: null });
         failCount++;
         if (opts.bail) break;
         continue;
@@ -701,7 +702,7 @@ export async function cmdTest(rawArgs) {
             await bounded(browser.stopRecording(), D.stopRecording, 'stopRecording');
           }
           const dur = elapsed(t0);
-          testResult = { name: t.name, file: t.file, tags: t.tags, contexts: testContextNames, severity: t.severity, status: 'passed', duration: dur, attempts: attempt, start: t0, stop: Date.now(), steps, output: output.join('\n'), error: null, screenshot: null, video: videoFile };
+          testResult = { name: t.name, file: t.file, tags: t.tags, param: t.param, contexts: testContextNames, severity: t.severity, status: 'passed', duration: dur, attempts: attempt, start: t0, stop: Date.now(), steps, output: output.join('\n'), error: null, screenshot: null, video: videoFile };
           lastError = null;
           break;
 
@@ -794,12 +795,24 @@ export async function cmdTest(rawArgs) {
           }
           lastError = errInfo;
           const dur = elapsed(t0);
-          testResult = { name: t.name, file: t.file, tags: t.tags, contexts: testContextNames, severity: t.severity, status: 'failed', duration: dur, attempts: attempt, start: t0, stop: Date.now(), steps, output: output.join('\n'), error: errInfo, screenshot: shotFile, video: videoFile };
+          testResult = { name: t.name, file: t.file, tags: t.tags, param: t.param, contexts: testContextNames, severity: t.severity, status: 'failed', duration: dur, attempts: attempt, start: t0, stop: Date.now(), steps, output: output.join('\n'), error: errInfo, screenshot: shotFile, video: videoFile };
 
           // A wedged renderer is not flakiness — retrying just buys another full timeout
           // plus another abort. Stop after the first hang.
           if (dead) break;
         }
+      }
+
+      // Web pages a test opened (web.open) are its own tabs, not 1C licences: closed after it, so they
+      // never count in the pool (maxContexts, eviction) of the next tests.
+      for (const name of browser.listWebContexts()) {
+        if (browser.getActiveContext() === name) {
+          const back = browser.listContexts().find((n) => !browser.listWebContexts().includes(n));
+          if (!back) continue;
+          try { await browser.setActiveContext(back); } catch {}
+        }
+        const r = await bounded(browser.closeContext(name), D.closeContext, `closeContext(${name})`);
+        if (!r.ok) await bounded(browser.abortContext(name), D.closeContext, `abortContext(${name})`);
       }
 
       // strict policy: release this test's non-pinned contexts right after it (all attempts done),

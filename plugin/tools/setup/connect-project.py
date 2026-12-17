@@ -1,37 +1,9 @@
-"""Подключить проект к ядру ones-core (плагин Claude Code): git, настройки, переменные, заготовки журналов.
+"""Подключить проект к плагину ones-core: git, настройки и запреты, переменные, .gitignore, журналы, хуки git, индекс кода.
+Только дописывает недостающее; --deny-only — лишь запреты и бюджет скиллов; --dry-run — только показать.
 
-    python connect-project.py --src <папка выгрузки конфигурации> --platform-bin <папка bin платформы 1С> [параметры]
-
-Что делает (только дописывает недостающее, ничего не удаляет; с --dry-run — только показывает):
-  1. git: если папка проекта ещё не репозиторий — git init (история проекта обязательна).
-  2. .claude/settings.json проекта: каталог плагинов и включение плагина ones-core; запреты опасных команд
-     (permissions.deny) — плагин сам их задать не может, поэтому они живут в настройках проекта; разрешения на
-     инструменты серверов плагина, которые только читают (permissions.allow: v8std, bsl-platform, bsl-context, code-index,
-     bsl-ls — решение владельца 17.10.2026), чтобы сессия не спрашивала о каждом, и чтение статей скиллов из кэша плагина
-     (Read(~/.claude/plugins/cache/ones-core/**), решение владельца 29.10.2026; запись туда не разрешается). Инструменты
-     1c-toolkit (запросы и код в базе) — по-прежнему с вопросом.
-  3. .claude/settings.local.json (вне git): переменные проекта — где выгрузка, где платформа, порты серверов.
-  4. .mcp.json проекта: необязательный сервер edt-mcp при --edt-port; 1c-forms идёт в плагине.
-  5. .gitignore: секреты, локальные настройки, логи, индексы.
-  6. docs-project/: заготовки журналов и оглавления, если их нет.
-  7. git pre-commit: проверка секретов перед коммитом (tools/git/secret-scan.py). Сканер копируется в папку данных
-     плагина (--plugin-data): путь к ней не меняется при обновлении плагина, а путь к самому плагину — меняется.
-     Чужой pre-commit не трогается — скрипт сообщает, какую строку в него добавить.
-  7б. git commit-msg: страж правил коммита — строка Co-Authored-By не проходит (копия tools/git/commit-msg плагина,
-     work-journals-and-commits п.8). Ставится и без --plugin-data; чужой commit-msg не трогается.
-  8. Индекс кода (ADR-0006): папка <проект>/.code-index, ссылка на неё из выгрузки, выгрузка в списке общего фонового
-     индексатора (code-index-daemon.py add, тоже по --plugin-data). Автозапуск и запуск индексатора — отдельным шагом
-     /ones-core:setup, по согласию владельца.
-Параметры: --project (по умолчанию текущая папка), --toolkit-port (по умолчанию 6003), --edt-port,
---plugin-data (папка данных плагина, ${CLAUDE_PLUGIN_DATA}), --marketplace (по умолчанию github: Only1S/1c-ai-core),
---dry-run.
-
-    python connect-project.py --project <папка проекта> --deny-only [--dry-run]
-
-Только запреты (с волны 1): в permissions.deny .claude/settings.json проекта дописать недостающие из project-deny.json и
-убрать снятые (retired); остальные настройки и шаги не трогаются, --src и --platform-bin не нужны. Каждая запись
-печатается до записи файла; с --dry-run — только печать. Команду подсказывает session-start, когда запреты отстают.
+    python connect-project.py --src <выгрузка> --platform-bin <bin платформы> [--plugin-data <папка>] | --deny-only
 """
+
 import argparse
 import json
 import os
@@ -45,14 +17,13 @@ PLUGIN_ID = 'ones-core@ones-core'
 READONLY_SERVERS = ('v8std', 'bsl-platform', 'bsl-context', 'code-index', 'bsl-ls')
 # бюджет списка скиллов: при 1% (по умолчанию) описания редких скиллов плагина срезаются; skillOverrides скиллы плагина не берёт
 SKILL_BUDGET = 0.02
-# встроенный список задач Claude Code: на Opus 5.x его инструменты выключены, пока переменной нет (решение владельца 20.11.2026)
+# встроенный список задач Claude Code: на Opus 5.x его инструменты выключены, пока переменной нет
 TODO_KEY, TODO_ON = 'CLAUDE_CODE_ENABLE_TODO_TOOLS', '1'
 DEFAULT_REPO = 'Only1S/1c-ai-core'
 
 
 def plugin_cache_read_rule():
-    """Правило чтения статей скиллов из кэша плагинов Claude Code: весь кэш ones-core (папка версии меняется с выпуском).
-    Путь в домашнем каталоге — формой ~/, иначе абсолютной //c/… (на Windows путь приводится к виду POSIX)."""
+    """Чтение всего кэша ones-core (папка версии меняется с выпуском); путь в домашнем каталоге — формой ~/, иначе //c/…."""
     cfg = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(os.path.expanduser('~'), '.claude')
     cache = os.path.abspath(os.path.join(cfg, 'plugins', 'cache', PLUGIN_ID.split('@')[1]))
     home = os.path.abspath(os.path.expanduser('~'))
@@ -60,12 +31,27 @@ def plugin_cache_read_rule():
         return 'Read(~/%s/**)' % os.path.relpath(cache, home).replace('\\', '/')
     drive, rest = os.path.splitdrive(cache)
     return 'Read(//%s%s/**)' % (drive.rstrip(':').lower() + '/' if drive else '', rest.replace('\\', '/').lstrip('/'))
-GITIGNORE = ['.env', '.env.*', '!.env.example', '.claude/settings.local.json', '.claude/task-steps.json', 'logs/', '*.log',
-             '.code-index/', '.form-bin-mirror/', '.archify/', '__pycache__/', '*.pyc']
+
+
+GITIGNORE = [
+    '.env',
+    '.env.*',
+    '!.env.example',
+    '.claude/settings.local.json',
+    '.claude/task-steps.json',
+    'logs/',
+    '*.log',
+    '.code-index/',
+    '.form-bin-mirror/',
+    '.archify/',
+    '.web-test-state/',
+    '__pycache__/',
+    '*.pyc',
+]
 JOURNALS = {
     'INDEX.md': '# Знания и журналы проекта\n\nОглавление `docs-project/`: журналы и знания этого проекта. Правила ядра — в плагине ones-core '
-                '(путь называет сообщение в начале сессии).\n\n## Журналы\n- [worklog](worklog.md) — журнал работы\n'
-                '- [changelog](changelog.md) — правки по строке\n- [observations](observations.md) — наблюдения, которые ещё не стали правилом\n',
+    '(путь называет сообщение в начале сессии).\n\n## Журналы\n- [worklog](worklog.md) — журнал работы\n'
+    '- [changelog](changelog.md) — правки по строке\n- [observations](observations.md) — наблюдения, которые ещё не стали правилом\n',
     'worklog.md': '# Журнал работы\n\nЧто прочитано, что сделано, текущее состояние — по вехам.\n',
     'changelog.md': '# Хронология правок\n\n| Время | Файл | Что изменено | Зачем | Проверка |\n|---|---|---|---|---|\n',
     'observations.md': '# Наблюдения\n\n| Дата | Что замечено | Где всплыло | Что предлагается |\n|---|---|---|---|\n',
@@ -80,8 +66,12 @@ def git_hooks_dir(proj):
     """Папка хуков git проекта (учитывает рабочие копии и core.hooksPath); без git — .git/hooks."""
     if os.path.isdir(os.path.join(proj, '.git')) or os.path.isfile(os.path.join(proj, '.git')):
         # путь — в UTF-8, как его отдаёт git: в кодировке системы кириллица в пути рабочей копии портилась
-        r = subprocess.run(['git', '-C', proj, 'rev-parse', '--git-path', 'hooks'], capture_output=True, encoding='utf-8',
-                           errors='replace')
+        r = subprocess.run(
+            ['git', '-C', proj, 'rev-parse', '--git-path', 'hooks'],
+            capture_output=True,
+            encoding='utf-8',
+            errors='replace',
+        )
         if r.returncode == 0 and r.stdout.strip():
             return os.path.join(proj, r.stdout.strip())
     return os.path.join(proj, '.git', 'hooks')
@@ -91,16 +81,19 @@ def pre_commit_text(scan, python):
     """Текст git pre-commit: сканер из папки данных плагина; нет сканера — коммит не запирается."""
     scan = scan.replace(chr(92), '/')
     python = python.replace(chr(92), '/')
-    return ('#!/bin/sh\n'
-            + HOOK_MARK + ' (ставит /ones-core:setup; обойти осознанно — git commit --no-verify)\n'
-            + 'SCAN="%s"\n' % scan
-            + 'PY="%s"\n' % python
-            + '[ -x "$PY" ] || PY=python\n'
-            + 'if [ ! -f "$SCAN" ]; then\n'
-            + '  echo "ones-core: сканер секретов не найден ($SCAN) - коммит без проверки; повторите /ones-core:setup"\n'
-            + '  exit 0\n'
-            + 'fi\n'
-            + '"$PY" "$SCAN" || exit 1\n')
+    return (
+        '#!/bin/sh\n'
+        + HOOK_MARK
+        + ' (ставит /ones-core:setup; обойти осознанно — git commit --no-verify)\n'
+        + 'SCAN="%s"\n' % scan
+        + 'PY="%s"\n' % python
+        + '[ -x "$PY" ] || PY=python\n'
+        + 'if [ ! -f "$SCAN" ]; then\n'
+        + '  echo "ones-core: сканер секретов не найден ($SCAN) - коммит без проверки; повторите /ones-core:setup"\n'
+        + '  exit 0\n'
+        + 'fi\n'
+        + '"$PY" "$SCAN" || exit 1\n'
+    )
 
 
 def load(path):
@@ -143,8 +136,7 @@ def add_todo_env(s):
 
 
 def deny_only(proj, dry):
-    """--deny-only: permissions.deny и бюджет списка скиллов в .claude/settings.json проекта; каждая запись печатается до записи файла.
-    Бюджет здесь же, потому что обновление проектов идёт этим путём: без него описания части скиллов плагина не доходят до модели."""
+    """Запреты и бюджет списка скиллов в настройках проекта: обновление проектов идёт этим путём, без бюджета скиллы срезаются."""
     sp = os.path.join(proj, '.claude', 'settings.json')
     s = load(sp)
     added, retired = merge_deny(s)
@@ -153,7 +145,10 @@ def deny_only(proj, dry):
         s['skillListingBudgetFraction'] = SKILL_BUDGET
     todo = add_todo_env(s)
     changed = added or retired or budget or todo
-    print(('Что будет сделано' if dry else 'Сделано') + (':' if changed else ': ничего — запреты проекта совпадают с шаблоном ядра'))
+    print(
+        ('Что будет сделано' if dry else 'Сделано')
+        + (':' if changed else ': ничего — запреты проекта совпадают с шаблоном ядра')
+    )
     for d in added:
         print('  + запрет %s' % d)
     for d in retired:
@@ -172,13 +167,25 @@ def main():
     ap = argparse.ArgumentParser(description='Подключить проект к ядру ones-core')
     ap.add_argument('--project', default=os.getcwd())
     ap.add_argument('--src', help='папка выгрузки конфигурации (src); обязательна, кроме --deny-only')
-    ap.add_argument('--platform-bin', help='папка bin платформы 1С, например C:/Program Files/1cv8/8.3.27.2214/bin; обязательна, кроме --deny-only')
+    ap.add_argument(
+        '--platform-bin',
+        help='папка bin платформы 1С, например C:/Program Files/1cv8/8.3.27.2214/bin; обязательна, кроме --deny-only',
+    )
     ap.add_argument('--toolkit-port', type=int, default=6003)
     ap.add_argument('--edt-port', type=int)
-    ap.add_argument('--plugin-data', help='папка данных плагина (${CLAUDE_PLUGIN_DATA}) — туда кладётся сканер секретов для pre-commit')
-    ap.add_argument('--marketplace', default=DEFAULT_REPO, help='репозиторий GitHub owner/name или локальная папка каталога')
+    ap.add_argument(
+        '--plugin-data',
+        help='папка данных плагина (${CLAUDE_PLUGIN_DATA}) — туда кладётся сканер секретов для pre-commit',
+    )
+    ap.add_argument(
+        '--marketplace', default=DEFAULT_REPO, help='репозиторий GitHub owner/name или локальная папка каталога'
+    )
     ap.add_argument('--dry-run', action='store_true')
-    ap.add_argument('--deny-only', action='store_true', help='только запреты и бюджет списка скиллов: дописать недостающие из шаблона и убрать снятые')
+    ap.add_argument(
+        '--deny-only',
+        action='store_true',
+        help='только запреты и бюджет списка скиллов: дописать недостающие из шаблона и убрать снятые',
+    )
     a = ap.parse_args()
     proj = os.path.abspath(a.project)
     dry = a.dry_run
@@ -205,11 +212,16 @@ def main():
     sp = os.path.join(proj, '.claude', 'settings.json')
     s = load(sp)
     before = json.dumps(s, sort_keys=True)
-    src = {'source': 'directory', 'path': a.marketplace} if os.path.isdir(a.marketplace) else {'source': 'github', 'repo': a.marketplace}
+    src = (
+        {'source': 'directory', 'path': a.marketplace}
+        if os.path.isdir(a.marketplace)
+        else {'source': 'github', 'repo': a.marketplace}
+    )
     s.setdefault('extraKnownMarketplaces', {}).setdefault('ones-core', {'source': src})
     s.setdefault('enabledPlugins', {}).setdefault(PLUGIN_ID, True)
     s.setdefault('skillListingBudgetFraction', SKILL_BUDGET)
     add_todo_env(s)
+    # запреты — в настройках проекта: плагин сам задать permissions.deny не может
     _, retired = merge_deny(s)
     deny = s['permissions']['deny']
     if retired:
@@ -220,9 +232,15 @@ def main():
         if rule not in allow:
             allow.append(rule)
     if json.dumps(s, sort_keys=True) != before:
-        save(sp, s, actions, '.claude/settings.json: плагин, %d запретов, разрешения на %d читающих серверов плагина и чтение '
-             'статей скиллов из кэша плагина, бюджет списка скиллов %s' % (len(deny), len(READONLY_SERVERS),
-                                                               s['skillListingBudgetFraction']), dry)
+        save(
+            sp,
+            s,
+            actions,
+            '.claude/settings.json: плагин, %d запретов, разрешения на %d читающих серверов плагина и чтение '
+            'статей скиллов из кэша плагина, бюджет списка скиллов %s'
+            % (len(deny), len(READONLY_SERVERS), s['skillListingBudgetFraction']),
+            dry,
+        )
 
     # 3. переменные проекта (вне git)
     lp = os.path.join(proj, '.claude', 'settings.local.json')
@@ -242,7 +260,7 @@ def main():
     mcp = load(mp)
     before = json.dumps(mcp, sort_keys=True)
     servers = mcp.setdefault('mcpServers', {})
-    # повторный setup с новым портом обновляет url (аудит 30.10.2026: setdefault оставлял старый порт, а переменная менялась)
+    # повторный setup с новым портом обновляет url: setdefault оставил бы старый порт при новой переменной
     for name, port in (('edt-mcp', a.edt_port),):
         if port:
             url = 'http://localhost:%d/mcp' % port
@@ -254,7 +272,9 @@ def main():
     if servers and json.dumps(mcp, sort_keys=True) != before:
         save(mp, mcp, actions, '.mcp.json: необязательные серверы (%s)' % ', '.join(servers), dry)
     if '1c-forms' in servers:
-        print('  ! в .mcp.json проекта остался свой сервер 1c-forms: теперь он идёт в плагине, запись и копию сервера в проекте можно удалить')
+        print(
+            '  ! в .mcp.json проекта остался свой сервер 1c-forms: теперь он идёт в плагине, запись и копию сервера в проекте можно удалить'
+        )
 
     # 5. .gitignore
     gp = os.path.join(proj, '.gitignore')
@@ -267,11 +287,15 @@ def main():
                 if have and have[-1] != '':
                     f.write('\n')
                 f.write('# ядро ones-core: секреты, локальные настройки, логи, индексы\n' + '\n'.join(add) + '\n')
-    # файл, уже закоммиченный до строки в .gitignore, git продолжает вести — сказать, само не убирать (ask-before-changing)
-    r = subprocess.run(['git', '-C', proj, 'ls-files', '--error-unmatch', '.claude/settings.local.json'], capture_output=True)
+    # файл, закоммиченный до строки в .gitignore, git продолжает вести — сказать, само не убирать
+    r = subprocess.run(
+        ['git', '-C', proj, 'ls-files', '--error-unmatch', '.claude/settings.local.json'], capture_output=True
+    )
     if r.returncode == 0:
-        actions.append('ВНИМАНИЕ: .claude/settings.local.json уже под git — .gitignore его не уберёт, а секрет из env попал бы '
-                       'в историю. Снять с учёта (файл останется на диске): git rm --cached .claude/settings.local.json и коммит')
+        actions.append(
+            'ВНИМАНИЕ: .claude/settings.local.json уже под git — .gitignore его не уберёт, а секрет из env попал бы '
+            'в историю. Снять с учёта (файл останется на диске): git rm --cached .claude/settings.local.json и коммит'
+        )
 
     # 6. журналы проекта
     for name, text in JOURNALS.items():
@@ -283,7 +307,7 @@ def main():
                 with open(p, 'w', encoding='utf-8', newline='\n') as f:
                     f.write(text)
 
-    # 7. проверка секретов перед коммитом
+    # 7. проверка секретов: сканер — в папке данных плагина, её путь не меняется при обновлении плагина
     if a.plugin_data:
         scan_src = os.path.join(os.path.dirname(HERE), 'git', 'secret-scan.py')
         scan_dst = os.path.join(os.path.abspath(a.plugin_data), 'bin', 'secret-scan.py')
@@ -297,8 +321,10 @@ def main():
         want = pre_commit_text(scan_dst, sys.executable)
         have_hook = open(hook, encoding='utf-8', errors='replace').read() if os.path.isfile(hook) else None
         if have_hook is not None and HOOK_MARK not in have_hook:
-            actions.append('git pre-commit: в проекте уже есть свой хук — не трогаю; проверку секретов добавить в него строкой: '
-                           '"%s" "%s" || exit 1' % (sys.executable.replace(chr(92), '/'), scan_dst.replace(chr(92), '/')))
+            actions.append(
+                'git pre-commit: в проекте уже есть свой хук — не трогаю; проверку секретов добавить в него строкой: '
+                '"%s" "%s" || exit 1' % (sys.executable.replace(chr(92), '/'), scan_dst.replace(chr(92), '/'))
+            )
         elif have_hook != want:
             actions.append('git pre-commit: проверка секретов перед коммитом')
             if not dry:
@@ -306,14 +332,16 @@ def main():
                 with open(hook, 'w', encoding='utf-8', newline='\n') as f:
                     f.write(want)
 
-    # 7б. страж правил коммита: строка Co-Authored-By не проходит (work-journals-and-commits п.8)
+    # 7б. страж правил коммита: строка Co-Authored-By не проходит
     cm_src = os.path.join(os.path.dirname(HERE), 'git', 'commit-msg')
     cm_hook = os.path.join(git_hooks_dir(proj), 'commit-msg')
     cm_want = open(cm_src, encoding='utf-8').read()
     cm_have = open(cm_hook, encoding='utf-8', errors='replace').read() if os.path.isfile(cm_hook) else None
     if cm_have is not None and COMMIT_MSG_MARK not in cm_have:
-        actions.append('git commit-msg: в проекте уже есть свой хук — не трогаю; строку Co-Authored-By он должен отклонять, '
-                       'образец — %s' % cm_src.replace(chr(92), '/'))
+        actions.append(
+            'git commit-msg: в проекте уже есть свой хук — не трогаю; строку Co-Authored-By он должен отклонять, '
+            'образец — %s' % cm_src.replace(chr(92), '/')
+        )
     elif cm_have != cm_want:
         actions.append('git commit-msg: строка Co-Authored-By в сообщении коммита не проходит')
         if not dry:
@@ -322,13 +350,26 @@ def main():
                 f.write(cm_want)
             os.chmod(cm_hook, 0o755)
 
-    # 8. индекс кода: папка индекса проекта, ссылка из выгрузки, выгрузка в списке общего индексатора (ADR-0006)
+    # 8. индекс кода: папка индекса проекта, ссылка из выгрузки, выгрузка в списке общего индексатора
     if a.plugin_data:
-        r = subprocess.run([sys.executable, os.path.join(HERE, 'code-index-daemon.py'), '--plugin-data', a.plugin_data, 'add',
-                            '--src', os.path.abspath(a.src), '--project', proj] + (['--dry-run'] if dry else []), capture_output=True)
+        r = subprocess.run(
+            [
+                sys.executable,
+                os.path.join(HERE, 'code-index-daemon.py'),
+                '--plugin-data',
+                a.plugin_data,
+                'add',
+                '--src',
+                os.path.abspath(a.src),
+                '--project',
+                proj,
+            ]
+            + (['--dry-run'] if dry else []),
+            capture_output=True,
+        )
         out = r.stdout.decode('utf-8', 'replace')
         if r.returncode == 0:
-            actions += ['индекс кода: ' + l.strip()[2:] for l in out.splitlines() if l.startswith('  - ')]
+            actions += ['индекс кода: ' + ln.strip()[2:] for ln in out.splitlines() if ln.startswith('  - ')]
         else:
             actions.append('индекс кода не подключён (код %d): %s' % (r.returncode, out.strip()[:300]))
 
@@ -336,8 +377,10 @@ def main():
     for x in actions:
         print('  - ' + x)
     if not dry and actions:
-        print('Дальше: перезапустить Claude Code в папке проекта — плагин подхватится; программы инструментов ставит '
-              'install-tools.py (команду покажет сообщение в начале сессии).')
+        print(
+            'Дальше: перезапустить Claude Code в папке проекта — плагин подхватится; программы инструментов ставит '
+            'install-tools.py (команду покажет сообщение в начале сессии).'
+        )
     return 0
 
 

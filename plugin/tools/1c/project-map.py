@@ -1,23 +1,9 @@
-"""Карта проекта 1С со связями (волна 3 п.3.7) — строится локально, код никуда не уходит.
+"""Карта проекта 1С по XML-выгрузке: подсистемы, объекты и вызовы между ними (code-index или разбор .bsl) — одна HTML-страница.
+Строится локально; наружу не публиковать — в ней имена и вызовы кода. Коды: 0 — карта построена, 2 — нет выгрузки.
 
-    python project-map.py --src <XML-выгрузка конфигурации> [--out <страница.html>]
-                          [--code-index <index.db или папка> | --no-code-index] [--lang ru]
-                          [--focus <Тип.Имя> [--archify-json <кандидат.json>] [--no-render]]
-
-Что на карте: дерево подсистем → объекты их состава → общие модули; у каждого объекта — кто его вызывает и кого вызывает он
-(ребро «объект → объект» со счётом вызовов и образцами «процедура → метод»). Вид ребра: «вызов» — метод общего модуля или
-процедура модуля менеджера; «обращение» — метод платформы у менеджера объекта (Справочники.Товары.НайтиПоКоду).
-Источник вызовов:
-  - индекс code-index (таблицы files и calls, только чтение), если он есть и построен по ЭТОЙ выгрузке (сверка путей файлов);
-    по умолчанию ищется в <выгрузка>/.code-index и <родитель>/.code-index (в т.ч. по алиасам), явно — --code-index;
-  - иначе — разбор модулей .bsl выгрузки: вызовы вида Модуль.Метод( и Менеджер.Имя.Метод( без комментариев и строк.
-    Вызовы через переменные, Выполнить() и ОбщегоНазначения.ОбщийМодуль("Имя") не видны ни тому, ни другому.
-Выход — одна HTML-страница без внешних адресов (данные внутри): поиск, дерево подсистем, карточка объекта с кликабельными
-связями и схемой соседства; открывается в браузере из файла. Наружу её не публиковать — в ней имена и вызовы кода.
---focus — дополнительно кандидат схемы archify (вид class: вызывающие → объект → вызываемые) и, если есть node и скилл
-archify, его страница (`archify render class`); вылизать её — скиллом archify (finalize).
-Формат EDT (.mdo) пока не поддержан — нужна XML-выгрузка (скилл db-dump-xml). Код выхода: 0 — карта построена, 2 — нет выгрузки.
+    python project-map.py --src <выгрузка> [--out <файл.html>] [--code-index <путь> | --no-code-index] [--focus <Тип.Имя>]
 """
+
 import argparse
 import datetime
 import glob
@@ -33,29 +19,52 @@ import urllib.parse
 
 # папка выгрузки → тип объекта (как в Configuration.xml), подпись типа во множественном числе
 TYPES = [
-    ('Subsystems', 'Subsystem', 'Подсистемы'), ('CommonModules', 'CommonModule', 'Общие модули'),
-    ('SessionParameters', 'SessionParameter', 'Параметры сеанса'), ('Roles', 'Role', 'Роли'),
-    ('CommonAttributes', 'CommonAttribute', 'Общие реквизиты'), ('ExchangePlans', 'ExchangePlan', 'Планы обмена'),
-    ('FilterCriteria', 'FilterCriterion', 'Критерии отбора'), ('EventSubscriptions', 'EventSubscription', 'Подписки на события'),
-    ('ScheduledJobs', 'ScheduledJob', 'Регламентные задания'), ('FunctionalOptions', 'FunctionalOption', 'Функциональные опции'),
+    ('Subsystems', 'Subsystem', 'Подсистемы'),
+    ('CommonModules', 'CommonModule', 'Общие модули'),
+    ('SessionParameters', 'SessionParameter', 'Параметры сеанса'),
+    ('Roles', 'Role', 'Роли'),
+    ('CommonAttributes', 'CommonAttribute', 'Общие реквизиты'),
+    ('ExchangePlans', 'ExchangePlan', 'Планы обмена'),
+    ('FilterCriteria', 'FilterCriterion', 'Критерии отбора'),
+    ('EventSubscriptions', 'EventSubscription', 'Подписки на события'),
+    ('ScheduledJobs', 'ScheduledJob', 'Регламентные задания'),
+    ('FunctionalOptions', 'FunctionalOption', 'Функциональные опции'),
     ('FunctionalOptionsParameters', 'FunctionalOptionsParameter', 'Параметры функциональных опций'),
-    ('DefinedTypes', 'DefinedType', 'Определяемые типы'), ('SettingsStorages', 'SettingsStorage', 'Хранилища настроек'),
-    ('CommonForms', 'CommonForm', 'Общие формы'), ('CommonCommands', 'CommonCommand', 'Общие команды'),
-    ('CommandGroups', 'CommandGroup', 'Группы команд'), ('CommonTemplates', 'CommonTemplate', 'Общие макеты'),
-    ('CommonPictures', 'CommonPicture', 'Общие картинки'), ('XDTOPackages', 'XDTOPackage', 'XDTO-пакеты'),
-    ('WebServices', 'WebService', 'Веб-сервисы'), ('HTTPServices', 'HTTPService', 'HTTP-сервисы'),
-    ('WSReferences', 'WSReference', 'WS-ссылки'), ('IntegrationServices', 'IntegrationService', 'Сервисы интеграции'),
-    ('StyleItems', 'StyleItem', 'Элементы стиля'), ('Styles', 'Style', 'Стили'), ('Languages', 'Language', 'Языки'),
-    ('Constants', 'Constant', 'Константы'), ('Catalogs', 'Catalog', 'Справочники'), ('Documents', 'Document', 'Документы'),
-    ('DocumentNumerators', 'DocumentNumerator', 'Нумераторы'), ('Sequences', 'Sequence', 'Последовательности'),
-    ('DocumentJournals', 'DocumentJournal', 'Журналы документов'), ('Enums', 'Enum', 'Перечисления'),
-    ('Reports', 'Report', 'Отчёты'), ('DataProcessors', 'DataProcessor', 'Обработки'),
+    ('DefinedTypes', 'DefinedType', 'Определяемые типы'),
+    ('SettingsStorages', 'SettingsStorage', 'Хранилища настроек'),
+    ('CommonForms', 'CommonForm', 'Общие формы'),
+    ('CommonCommands', 'CommonCommand', 'Общие команды'),
+    ('CommandGroups', 'CommandGroup', 'Группы команд'),
+    ('CommonTemplates', 'CommonTemplate', 'Общие макеты'),
+    ('CommonPictures', 'CommonPicture', 'Общие картинки'),
+    ('XDTOPackages', 'XDTOPackage', 'XDTO-пакеты'),
+    ('WebServices', 'WebService', 'Веб-сервисы'),
+    ('HTTPServices', 'HTTPService', 'HTTP-сервисы'),
+    ('WSReferences', 'WSReference', 'WS-ссылки'),
+    ('IntegrationServices', 'IntegrationService', 'Сервисы интеграции'),
+    ('StyleItems', 'StyleItem', 'Элементы стиля'),
+    ('Styles', 'Style', 'Стили'),
+    ('Languages', 'Language', 'Языки'),
+    ('Constants', 'Constant', 'Константы'),
+    ('Catalogs', 'Catalog', 'Справочники'),
+    ('Documents', 'Document', 'Документы'),
+    ('DocumentNumerators', 'DocumentNumerator', 'Нумераторы'),
+    ('Sequences', 'Sequence', 'Последовательности'),
+    ('DocumentJournals', 'DocumentJournal', 'Журналы документов'),
+    ('Enums', 'Enum', 'Перечисления'),
+    ('Reports', 'Report', 'Отчёты'),
+    ('DataProcessors', 'DataProcessor', 'Обработки'),
     ('ChartsOfCharacteristicTypes', 'ChartOfCharacteristicTypes', 'Планы видов характеристик'),
-    ('ChartsOfAccounts', 'ChartOfAccounts', 'Планы счетов'), ('ChartsOfCalculationTypes', 'ChartOfCalculationTypes', 'Планы видов расчёта'),
-    ('InformationRegisters', 'InformationRegister', 'Регистры сведений'), ('AccumulationRegisters', 'AccumulationRegister', 'Регистры накопления'),
-    ('AccountingRegisters', 'AccountingRegister', 'Регистры бухгалтерии'), ('CalculationRegisters', 'CalculationRegister', 'Регистры расчёта'),
-    ('BusinessProcesses', 'BusinessProcess', 'Бизнес-процессы'), ('Tasks', 'Task', 'Задачи'),
-    ('ExternalDataSources', 'ExternalDataSource', 'Внешние источники данных'), ('Bots', 'Bot', 'Боты'),
+    ('ChartsOfAccounts', 'ChartOfAccounts', 'Планы счетов'),
+    ('ChartsOfCalculationTypes', 'ChartOfCalculationTypes', 'Планы видов расчёта'),
+    ('InformationRegisters', 'InformationRegister', 'Регистры сведений'),
+    ('AccumulationRegisters', 'AccumulationRegister', 'Регистры накопления'),
+    ('AccountingRegisters', 'AccountingRegister', 'Регистры бухгалтерии'),
+    ('CalculationRegisters', 'CalculationRegister', 'Регистры расчёта'),
+    ('BusinessProcesses', 'BusinessProcess', 'Бизнес-процессы'),
+    ('Tasks', 'Task', 'Задачи'),
+    ('ExternalDataSources', 'ExternalDataSource', 'Внешние источники данных'),
+    ('Bots', 'Bot', 'Боты'),
 ]
 DIR2TYPE = {d: t for d, t, _ in TYPES}
 TYPE2DIR = {t: d for d, t, _ in TYPES}
@@ -63,23 +72,55 @@ TYPE_LABEL = {t: lbl for _, t, lbl in TYPES}
 TYPE_LABEL['Configuration'] = 'Конфигурация'
 # имя менеджера в коде (оба языка встроенного языка) → тип объекта
 MANAGERS = {
-    'справочники': 'Catalog', 'catalogs': 'Catalog', 'документы': 'Document', 'documents': 'Document',
-    'обработки': 'DataProcessor', 'dataprocessors': 'DataProcessor', 'отчеты': 'Report', 'отчёты': 'Report', 'reports': 'Report',
-    'регистрысведений': 'InformationRegister', 'informationregisters': 'InformationRegister',
-    'регистрынакопления': 'AccumulationRegister', 'accumulationregisters': 'AccumulationRegister',
-    'регистрыбухгалтерии': 'AccountingRegister', 'accountingregisters': 'AccountingRegister',
-    'регистрырасчета': 'CalculationRegister', 'calculationregisters': 'CalculationRegister',
-    'планысчетов': 'ChartOfAccounts', 'chartsofaccounts': 'ChartOfAccounts',
-    'планывидовхарактеристик': 'ChartOfCharacteristicTypes', 'chartsofcharacteristictypes': 'ChartOfCharacteristicTypes',
-    'планывидоврасчета': 'ChartOfCalculationTypes', 'chartsofcalculationtypes': 'ChartOfCalculationTypes',
-    'планыобмена': 'ExchangePlan', 'exchangeplans': 'ExchangePlan', 'бизнеспроцессы': 'BusinessProcess', 'businessprocesses': 'BusinessProcess',
-    'задачи': 'Task', 'tasks': 'Task', 'перечисления': 'Enum', 'enums': 'Enum', 'константы': 'Constant', 'constants': 'Constant',
-    'журналыдокументов': 'DocumentJournal', 'documentjournals': 'DocumentJournal',
-    'последовательности': 'Sequence', 'sequences': 'Sequence', 'хранилищанастроек': 'SettingsStorage', 'settingsstorages': 'SettingsStorage',
+    'справочники': 'Catalog',
+    'catalogs': 'Catalog',
+    'документы': 'Document',
+    'documents': 'Document',
+    'обработки': 'DataProcessor',
+    'dataprocessors': 'DataProcessor',
+    'отчеты': 'Report',
+    'отчёты': 'Report',
+    'reports': 'Report',
+    'регистрысведений': 'InformationRegister',
+    'informationregisters': 'InformationRegister',
+    'регистрынакопления': 'AccumulationRegister',
+    'accumulationregisters': 'AccumulationRegister',
+    'регистрыбухгалтерии': 'AccountingRegister',
+    'accountingregisters': 'AccountingRegister',
+    'регистрырасчета': 'CalculationRegister',
+    'calculationregisters': 'CalculationRegister',
+    'планысчетов': 'ChartOfAccounts',
+    'chartsofaccounts': 'ChartOfAccounts',
+    'планывидовхарактеристик': 'ChartOfCharacteristicTypes',
+    'chartsofcharacteristictypes': 'ChartOfCharacteristicTypes',
+    'планывидоврасчета': 'ChartOfCalculationTypes',
+    'chartsofcalculationtypes': 'ChartOfCalculationTypes',
+    'планыобмена': 'ExchangePlan',
+    'exchangeplans': 'ExchangePlan',
+    'бизнеспроцессы': 'BusinessProcess',
+    'businessprocesses': 'BusinessProcess',
+    'задачи': 'Task',
+    'tasks': 'Task',
+    'перечисления': 'Enum',
+    'enums': 'Enum',
+    'константы': 'Constant',
+    'constants': 'Constant',
+    'журналыдокументов': 'DocumentJournal',
+    'documentjournals': 'DocumentJournal',
+    'последовательности': 'Sequence',
+    'sequences': 'Sequence',
+    'хранилищанастроек': 'SettingsStorage',
+    'settingsstorages': 'SettingsStorage',
 }
-CM_FLAGS = [('Global', 'Глобальный'), ('Server', 'Сервер'), ('ClientManagedApplication', 'Клиент'),
-            ('ClientOrdinaryApplication', 'Клиент (обычное приложение)'), ('ExternalConnection', 'Внешнее соединение'),
-            ('ServerCall', 'ВызовСервера'), ('Privileged', 'Привилегированный')]
+CM_FLAGS = [
+    ('Global', 'Глобальный'),
+    ('Server', 'Сервер'),
+    ('ClientManagedApplication', 'Клиент'),
+    ('ClientOrdinaryApplication', 'Клиент (обычное приложение)'),
+    ('ExternalConnection', 'Внешнее соединение'),
+    ('ServerCall', 'ВызовСервера'),
+    ('Privileged', 'Привилегированный'),
+]
 REUSE = {'DuringRequest': 'на время вызова', 'DuringSession': 'на время сеанса'}
 PROC = re.compile(r'^\s*(?:&\S+\s+)?(?:Асинх\s+|Async\s+)?(?:Процедура|Функция|Procedure|Function)\s+(\w+)\s*\(', re.I)
 PROC_END = re.compile(r'^\s*(?:КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)\b', re.I)
@@ -144,9 +185,17 @@ def read_subsystems(src, lang, add_obj):
             cm = re.search(r'(?s)<Content>(.*?)</Content>', props)
             refs = re.findall(r'<xr:Item[^>]*>\s*([A-Za-z]+\.[^<\s]+)\s*</xr:Item>', cm.group(1)) if cm else []
             idx = len(out)
-            out.append({'n': name, 's': pick_lang(sm.group(1) if sm else '', lang), 'p': parent,
-                        'path': prefix + name, 'c': [r for r in refs if add_obj(r)]})
+            out.append(
+                {
+                    'n': name,
+                    's': pick_lang(sm.group(1) if sm else '', lang),
+                    'p': parent,
+                    'path': prefix + name,
+                    'c': [r for r in refs if add_obj(r)],
+                }
+            )
             walk(os.path.join(folder, name, 'Subsystems'), idx, prefix + name + '/')
+
     walk(os.path.join(src, 'Subsystems'), -1, '')
     return out
 
@@ -169,9 +218,10 @@ def owner_of(rel):
 
 
 def strip_code(text):
-    """Комментарии убираются, строки становятся пустыми "" (многострочная строка оставляет свои переводы строк —
-    номера строк не сдвигаются). Самая левая находка решает: «//» внутри строки — часть строки, кавычка в комментарии — комментарий."""
-    return STR_OR_COMMENT.sub(lambda mm: '' if mm.group(0)[0] == '/' else '"' + '\n' * mm.group(0).count('\n') + '"', text)
+    """Убрать комментарии и опустошить строки, сохранив их переводы строк, — номера строк не сдвигаются."""
+    return STR_OR_COMMENT.sub(
+        lambda mm: '' if mm.group(0)[0] == '/' else '"' + '\n' * mm.group(0).count('\n') + '"', text
+    )
 
 
 def parse_module(text):
@@ -200,11 +250,11 @@ def parse_module(text):
 class Model:
     def __init__(self):
         self.objects, self.index = [], {}
-        self.cms = {}          # нижний регистр имени общего модуля → полное имя
-        self.by_type = {}      # (тип, нижний регистр имени) → полное имя
-        self.defs = {}         # полное имя объекта → процедуры модуля менеджера (нижний регистр)
-        self.edges = {}        # (от, к, вид) → [счёт, образцы]
-        self.modules = {}      # полное имя → число модулей
+        self.cms = {}  # нижний регистр имени общего модуля → полное имя
+        self.by_type = {}  # (тип, нижний регистр имени) → полное имя
+        self.defs = {}  # полное имя объекта → процедуры модуля менеджера (нижний регистр)
+        self.edges = {}  # (от, к, вид) → [счёт, образцы]
+        self.modules = {}  # полное имя → число модулей
 
     def add(self, full, syn='', flags=''):
         if full in self.index:
@@ -266,6 +316,7 @@ def read_config(src, lang):
             return False
         m.add(ref)
         return True
+
     subs = read_subsystems(src, lang, add_ref)
     for s in subs:
         s['c'] = sorted({m.index[r] for r in s['c']})
@@ -310,11 +361,18 @@ def ci_open(db):
 def ci_candidates(src, explicit):
     if explicit:
         if os.path.isdir(explicit):
-            return [p for p in [os.path.join(explicit, 'index.db')] + sorted(glob.glob(os.path.join(explicit, '*', 'index.db'))) if os.path.isfile(p)]
+            return [
+                p
+                for p in [os.path.join(explicit, 'index.db')]
+                + sorted(glob.glob(os.path.join(explicit, '*', 'index.db')))
+                if os.path.isfile(p)
+            ]
         return [explicit]
     out = []
     for base in (src, os.path.dirname(os.path.abspath(src))):
-        out += [os.path.join(base, '.code-index', 'index.db')] + sorted(glob.glob(os.path.join(base, '.code-index', '*', 'index.db')))
+        out += [os.path.join(base, '.code-index', 'index.db')] + sorted(
+            glob.glob(os.path.join(base, '.code-index', '*', 'index.db'))
+        )
     return [p for p in out if os.path.isfile(p)]
 
 
@@ -370,23 +428,43 @@ def build(src, lang, code_index=None, use_index=True):
             if ok:
                 links_from_index(m, db)
                 source = 'code-index'
-                note = 'индекс code-index: %s (обновлён %s)' % (db, datetime.datetime.fromtimestamp(os.path.getmtime(db)).strftime('%Y-%m-%d %H:%M'))
+                note = 'индекс code-index: %s (обновлён %s)' % (
+                    db,
+                    datetime.datetime.fromtimestamp(os.path.getmtime(db)).strftime('%Y-%m-%d %H:%M'),
+                )
                 break
             note = '%s: %s — связи разобраны по модулям выгрузки' % (db, why)
     if source == 'modules':
         links_from_modules(m, src)
-        note = (note + '. ' if note else '') + ('разбор модулей выгрузки: вызовы «Модуль.Метод(» и «Менеджер.Имя.Метод(» без комментариев '
-                                               'и строк; вызовы через переменные и Выполнить() не видны')
+        note = (note + '. ' if note else '') + (
+            'разбор модулей выгрузки: вызовы «Модуль.Метод(» и «Менеджер.Имя.Метод(» без комментариев '
+            'и строк; вызовы через переменные и Выполнить() не видны'
+        )
     for full, n in m.modules.items():
         m.objects[m.index[full]]['m'] = n
     edges = [[m.index[a], m.index[b], c, k, s] for (a, b, k), (c, s) in sorted(m.edges.items())]
-    data = {'meta': {'config': cfg_name, 'synonym': cfg_syn, 'source': source, 'note': note, 'src': os.path.abspath(src),
-                     'generated': datetime.datetime.now().strftime('%Y-%m-%d %H:%M'),
-                     'counts': {'objects': len(m.objects), 'subsystems': len(subs), 'edges': len(edges),
-                                'commonModules': len(m.cms), 'calls': sum(e[2] for e in edges if e[3] == 'call')}},
-            'types': {t: TYPE_LABEL.get(t, t) for t in sorted({o['t'] for o in m.objects})},
-            'order': [t for _, t, _ in TYPES] + ['Configuration'],
-            'objects': m.objects, 'subsystems': subs, 'edges': edges}
+    data = {
+        'meta': {
+            'config': cfg_name,
+            'synonym': cfg_syn,
+            'source': source,
+            'note': note,
+            'src': os.path.abspath(src),
+            'generated': datetime.datetime.now().strftime('%Y-%m-%d %H:%M'),
+            'counts': {
+                'objects': len(m.objects),
+                'subsystems': len(subs),
+                'edges': len(edges),
+                'commonModules': len(m.cms),
+                'calls': sum(e[2] for e in edges if e[3] == 'call'),
+            },
+        },
+        'types': {t: TYPE_LABEL.get(t, t) for t in sorted({o['t'] for o in m.objects})},
+        'order': [t for _, t, _ in TYPES] + ['Configuration'],
+        'objects': m.objects,
+        'subsystems': subs,
+        'edges': edges,
+    }
     return data
 
 
@@ -406,29 +484,60 @@ def focus_candidate(data, full, title_limit=6):
             if mth not in methods:
                 methods.append(mth)
     o = data['objects'][me]
-    sub = lambda x: (x['s'] or data['types'].get(x['t'], x['t']))[:60]
-    types = [{'id': 'focus', 'label': full, 'kind': 'class', 'sublabel': sub(o), 'row': max(len(inc), len(out), 1) // 2, 'col': 1,
-              'methods': [{'name': x, 'visibility': 'public'} for x in methods[:8]]}]
+
+    def sub(x):
+        return (x['s'] or data['types'].get(x['t'], x['t']))[:60]
+
+    types = [
+        {
+            'id': 'focus',
+            'label': full,
+            'kind': 'class',
+            'sublabel': sub(o),
+            'row': max(len(inc), len(out), 1) // 2,
+            'col': 1,
+            'methods': [{'name': x, 'visibility': 'public'} for x in methods[:8]],
+        }
+    ]
     rels = []
     for side, lst, col in (('in', inc, 0), ('out', out, 2)):
         for r, e in enumerate(lst):
             other = data['objects'][e[0] if side == 'in' else e[1]]
             tid = '%s%d' % (side, r)
-            types.append({'id': tid, 'label': other['n'], 'kind': 'class', 'sublabel': sub(other), 'row': r, 'col': col})
-            rels.append({'from': tid if side == 'in' else 'focus', 'to': 'focus' if side == 'in' else tid,
-                         'kind': 'dependency', 'label': '%d выз.' % e[2]})
-    return {'schema_version': 1, 'diagram_type': 'class',
-            'meta': {'title': 'Связи: ' + full, 'subtitle': 'Слева — кто вызывает, справа — кого вызывает (до %d самых частых); '
-                     'источник — %s' % (title_limit, 'индекс code-index' if data['meta']['source'] == 'code-index' else 'разбор модулей'),
-                     'quality_profile': 'standard'},
-            'layout': {'mode': 'grid'}, 'types': types, 'relationships': rels}
+            types.append(
+                {'id': tid, 'label': other['n'], 'kind': 'class', 'sublabel': sub(other), 'row': r, 'col': col}
+            )
+            rels.append(
+                {
+                    'from': tid if side == 'in' else 'focus',
+                    'to': 'focus' if side == 'in' else tid,
+                    'kind': 'dependency',
+                    'label': '%d выз.' % e[2],
+                }
+            )
+    return {
+        'schema_version': 1,
+        'diagram_type': 'class',
+        'meta': {
+            'title': 'Связи: ' + full,
+            'subtitle': 'Слева — кто вызывает, справа — кого вызывает (до %d самых частых); '
+            'источник — %s'
+            % (title_limit, 'индекс code-index' if data['meta']['source'] == 'code-index' else 'разбор модулей'),
+            'quality_profile': 'standard',
+        },
+        'layout': {'mode': 'grid'},
+        'types': types,
+        'relationships': rels,
+    }
 
 
 def archify_bin():
     here = os.path.dirname(os.path.abspath(__file__))
     plugin_root = os.path.dirname(os.path.dirname(here))
-    for p in (os.path.join(plugin_root, 'skills', 'archify', 'bin', 'archify.mjs'),
-              os.path.join(os.path.dirname(plugin_root), '.claude', 'skills', 'archify', 'bin', 'archify.mjs')):
+    for p in (
+        os.path.join(plugin_root, 'skills', 'archify', 'bin', 'archify.mjs'),
+        os.path.join(os.path.dirname(plugin_root), '.claude', 'skills', 'archify', 'bin', 'archify.mjs'),
+    ):
         if os.path.isfile(p):
             return p
     return None
@@ -443,31 +552,51 @@ def page(data):
 
 def main():
     sys.stdout.reconfigure(encoding='utf-8')
-    ap = argparse.ArgumentParser(description='Карта проекта 1С со связями по XML-выгрузке (локально, только чтение выгрузки).')
+    ap = argparse.ArgumentParser(
+        description='Карта проекта 1С со связями по XML-выгрузке (локально, только чтение выгрузки).'
+    )
     ap.add_argument('--src', required=True, help='корень XML-выгрузки конфигурации (там Configuration.xml)')
-    ap.add_argument('--out', help='страница карты (по умолчанию .archify/project-map-<время>/project-map.html в текущей папке)')
-    ap.add_argument('--code-index', help='индекс code-index: файл index.db или папка с ним (по умолчанию — поиск рядом с выгрузкой)')
+    ap.add_argument(
+        '--out', help='страница карты (по умолчанию .archify/project-map-<время>/project-map.html в текущей папке)'
+    )
+    ap.add_argument(
+        '--code-index', help='индекс code-index: файл index.db или папка с ним (по умолчанию — поиск рядом с выгрузкой)'
+    )
     ap.add_argument('--no-code-index', action='store_true', help='не брать индекс, разобрать модули выгрузки')
     ap.add_argument('--lang', default='ru', help='язык синонимов (код языка конфигурации), по умолчанию ru')
-    ap.add_argument('--focus', help='полное имя объекта (CommonModule.Имя, Document.Имя) — кандидат схемы archify его связей')
+    ap.add_argument(
+        '--focus', help='полное имя объекта (CommonModule.Имя, Document.Имя) — кандидат схемы archify его связей'
+    )
     ap.add_argument('--archify-json', help='куда положить кандидат archify (по умолчанию рядом со страницей карты)')
     ap.add_argument('--no-render', action='store_true', help='только кандидат archify, без запуска archify render')
     a = ap.parse_args()
     src = os.path.abspath(a.src)
     if not os.path.isfile(os.path.join(src, 'Configuration.xml')):
         edt = os.path.isfile(os.path.join(src, 'Configuration', 'Configuration.mdo'))
-        print('нет Configuration.xml в %s%s' % (src, ' — это проект EDT; карта строится по XML-выгрузке (скилл db-dump-xml)' if edt else ''))
+        print(
+            'нет Configuration.xml в %s%s'
+            % (src, ' — это проект EDT; карта строится по XML-выгрузке (скилл db-dump-xml)' if edt else '')
+        )
         return 2
-    out = os.path.abspath(a.out or os.path.join(os.getcwd(), '.archify', 'project-map-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'),
-                                                'project-map.html'))
+    out = os.path.abspath(
+        a.out
+        or os.path.join(
+            os.getcwd(),
+            '.archify',
+            'project-map-' + datetime.datetime.now().strftime('%Y%m%d-%H%M%S'),
+            'project-map.html',
+        )
+    )
     data = build(src, a.lang, a.code_index, not a.no_code_index)
     os.makedirs(os.path.dirname(out), exist_ok=True)
     with open(out, 'w', encoding='utf-8', newline='\n') as f:
         f.write(page(data))
     c = data['meta']['counts']
     print('карта: %s' % out)
-    print('объектов %d, подсистем %d, общих модулей %d, связей %d (вызовов %d); источник: %s'
-          % (c['objects'], c['subsystems'], c['commonModules'], c['edges'], c['calls'], data['meta']['note']))
+    print(
+        'объектов %d, подсистем %d, общих модулей %d, связей %d (вызовов %d); источник: %s'
+        % (c['objects'], c['subsystems'], c['commonModules'], c['edges'], c['calls'], data['meta']['note'])
+    )
     if a.focus:
         cand = focus_candidate(data, a.focus)
         if cand is None:
@@ -484,13 +613,20 @@ def main():
         if a.no_render:
             return 0
         if not node or not arch:
-            print('archify render не запущен: нет %s — кандидат можно отрисовать скиллом archify' % ('node' if not node else 'скилла archify'))
+            print(
+                'archify render не запущен: нет %s — кандидат можно отрисовать скиллом archify'
+                % ('node' if not node else 'скилла archify')
+            )
             return 0
         stem = os.path.splitext(cj)[0]
-        fh = (stem[:-len('.class')] if stem.endswith('.class') else stem) + '.html'
+        fh = (stem[: -len('.class')] if stem.endswith('.class') else stem) + '.html'
         r = subprocess.run([node, arch, 'render', 'class', cj, fh, '--quality', 'standard'], capture_output=True)
         tail = (r.stdout + r.stderr).decode('utf-8', 'replace').strip().splitlines()[-3:]
-        print(('схема связей: %s' % fh) if r.returncode == 0 else 'archify render: код %d — %s' % (r.returncode, ' | '.join(tail)))
+        print(
+            ('схема связей: %s' % fh)
+            if r.returncode == 0
+            else 'archify render: код %d — %s' % (r.returncode, ' | '.join(tail))
+        )
     return 0
 
 

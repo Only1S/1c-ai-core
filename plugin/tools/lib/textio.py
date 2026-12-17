@@ -1,14 +1,9 @@
-"""Чтение и запись текстовых файлов ядра без порчи кодировки.
+"""Чтение и запись текстовых файлов ядра: UTF-8, BOM — как был (PowerShell 5.1 без BOM читает кириллицу как ANSI).
+Перевод строк — по типу файла: .cmd/.bat/.vbs — CRLF, остальное — LF; запуск руками приводит файлы к нему.
 
-Правила (те же, что в .gitattributes и .editorconfig):
-- кодировка UTF-8; BOM сохраняется ровно таким, каким был (у .ps1 он обязателен — PowerShell 5.1
-  без BOM читает кириллицу как ANSI);
-- переводы строк определяет ТИП файла, а не его прошлое состояние: .cmd/.bat/.vbs — CRLF, всё остальное — LF.
-
-Использование:
-    from textio import read, write, replace
-    replace('docs/x.md', 'старый текст', 'новый текст')   # падает, если вхождений не ровно count
+    python tools/lib/textio.py <файл>... | --all
 """
+
 import os
 
 CRLF = '\r\n'
@@ -62,12 +57,15 @@ def normalize(path):
 
 
 def tracked_text_files(root='.'):
-    """Отслеживаемые git текстовые файлы. Пропускаются двоичные и помеченные в .gitattributes
-    как -text (исходники 1С — байт в байт). core.quotepath=off — иначе git отдаёт кириллические
-    имена в экранированном виде, и такие файлы молча выпадали из обработки."""
+    """Отслеживаемые git текстовые файлы без двоичных и -text; quotepath=off — иначе кириллические имена молча выпадают."""
     import subprocess
-    out = subprocess.run(['git', '-C', root, '-c', 'core.quotepath=off', 'ls-files', '--eol'],
-                         capture_output=True, text=True, encoding='utf-8').stdout
+
+    out = subprocess.run(
+        ['git', '-C', root, '-c', 'core.quotepath=off', 'ls-files', '--eol'],
+        capture_output=True,
+        text=True,
+        encoding='utf-8',
+    ).stdout
     files = []
     for line in out.splitlines():
         meta, _, path = line.partition('\t')
@@ -79,9 +77,8 @@ def tracked_text_files(root='.'):
 
 
 if __name__ == '__main__':
-    # python tools/lib/textio.py <файл>...  — привести файлы к положенному переводу строк
-    # python tools/lib/textio.py --all     — все отслеживаемые текстовые файлы проекта (содержимое не меняется)
     import sys
+
     targets = tracked_text_files() if sys.argv[1:] == ['--all'] else sys.argv[1:]
     changed = 0
     for p in targets:

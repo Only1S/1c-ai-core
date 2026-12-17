@@ -1,18 +1,9 @@
 #!/usr/bin/env python3
-"""Взвод гейта конца хода по файлам 1С, записанным командой оболочки (по мотивам Romandredan/1c-quality-gate, MIT).
+"""Взвод гейта конца хода по файлам 1С, записанным командой оболочки: у Bash/PowerShell нет аргумента «файл».
 
-У команды Bash/PowerShell нет аргумента «файл»: модуль, записанный генератором, скриптом или `git apply`, гейт stop-guard не
-видел (10.11.2026 конвертер записал 14 тыс. строк BSL — гейт заметил только модуль, правленный инструментом). Поэтому:
-
-- PreToolUse: время старта команды и её ключ (stop-guard.cmd_key); фоновой команде — подсказка: её запись хук не увидит;
-- PostToolUse / PostToolUseFailure: `git status` рабочих деревьев (stop-guard.work_tops) — файлы 1С (stop-guard.is_1c),
-  изменённые или новые и записанные не раньше старта команды, — в logs/shell-arm.json по сессии. Игнорируемые git файлы
-  в `status` не попадают; грязный до команды и ею не тронутый файл отсекается временем записи.
-
-stop-guard требует для них те же проверки, что для правки инструментом (до 5 модулей — validate_module по каждому, больше —
-пакетная проверка). Любой сбой хука — пропуск (код 0): гейт не должен мешать работе из-за своей поломки; но не молча —
-systemMessage с пометкой DEGRADED (контракт деградации, с 20.11.2026), в том числе когда git status дерева не ответил.
+PreToolUse запоминает старт команды, PostToolUse — файлы 1С из `git status`, записанные после него; сбой — пропуск с DEGRADED.
 """
+
 import importlib.util
 import json
 import os
@@ -22,26 +13,36 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SHELL_STATE = os.path.join('logs', 'shell-arm.json')   # путь состояния от корня проекта; stop-guard берёт его отсюда
-PENDING_TTL = 6 * 3600     # незавершённые записи старше — выбрасываются
-ROWS_MAX = 400             # записей взвода на сессию
-GIT = ['git', '--no-optional-locks', '-c', 'core.quotepath=off']   # без записи .git/index: не спорим за блокировку с git агента
+SHELL_STATE = os.path.join('logs', 'shell-arm.json')  # путь состояния от корня проекта; stop-guard берёт его отсюда
+PENDING_TTL = 6 * 3600  # незавершённые записи старше — выбрасываются
+ROWS_MAX = 400  # записей взвода на сессию
+GIT = [
+    'git',
+    '--no-optional-locks',
+    '-c',
+    'core.quotepath=off',
+]  # без записи .git/index: не спорим за блокировку с git агента
 # Сроки git: в сумме меньше таймаута хука в hooks.json (30 с), иначе Claude Code снимет хук раньше, чем он назовёт сбой
 GIT_TOP_TIMEOUT = 5
 GIT_STATUS_TIMEOUT = 15
-REPLACE_TRIES = 20         # подмена файла состояния: до ~1 с, пока другой процесс держит его открытым
+REPLACE_TRIES = 20  # подмена файла состояния: до ~1 с, пока другой процесс держит его открытым
 # Проверки ядра идут в фоне по правилу run-checks-quietly-in-background и исходники 1С проекта не пишут: подсказка им — шум.
-QUIET_BACKGROUND = re.compile(r'(health-check|contour-tests|mcp-smoke|weekly-check|release-core|build-plugin|run-tests|'
-                              r'run-scenario|plugin-eval|gen-doc-index|gen-contour-registry)\.py\b', re.I)
-BACKGROUND_HINT = ('shell-arm: команда запущена в фоне — файлы 1С, которые она запишет, гейт конца хода не увидит. '
-                   'Если она пишет исходники 1С, запусти её без фона или проверь записанное (validate_module по модулям, '
-                   'bsl-analyzer analyze по папке).')
+QUIET_BACKGROUND = re.compile(
+    r'(health-check|contour-tests|mcp-smoke|weekly-check|release-core|build-plugin|run-tests|'
+    r'run-scenario|plugin-eval|gen-doc-index|gen-contour-registry)\.py\b',
+    re.I,
+)
+BACKGROUND_HINT = (
+    'shell-arm: команда запущена в фоне — файлы 1С, которые она запишет, гейт конца хода не увидит. '
+    'Если она пишет исходники 1С, запусти её без фона или проверь записанное (validate_module по модулям, '
+    'bsl-analyzer analyze по папке).'
+)
 
 
 def cmd_key(cmd):
-    """Ключ команды оболочки: им гейт конца хода (stop-guard) связывает записанные командой файлы 1С с вызовом в журнале хода.
-    Определение одно — здесь: до команды хук не грузит stop-guard (замер 11.11.2026, ~35 мс на каждом вызове оболочки)."""
+    """Ключ команды для stop-guard; определён здесь: грузить stop-guard до команды — ~35 мс на каждом вызове оболочки."""
     import hashlib
+
     return hashlib.sha256(str(cmd or '').strip().encode('utf-8')).hexdigest()[:16]
 
 
@@ -52,12 +53,11 @@ def load_sg():
     return mod
 
 
-TIMEOUT = object()   # git не ответил в срок — в отличие от None (ненулевой код: не репозиторий и т. п.)
+TIMEOUT = object()  # git не ответил в срок — в отличие от None (ненулевой код: не репозиторий и т. п.)
 
 
 def run_all(argvs, timeout=60):
-    """Команды git параллельно (у тяжёлого проекта пять деревьев по ~0,2 с — последовательно было бы секунду на каждый вызов).
-    Срок общий на все команды, а не на каждую: ожидания по деревьям не складываются."""
+    """Команды git параллельно с общим сроком на все: ожидания по деревьям не складываются."""
     procs = [subprocess.Popen(a, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) for a in argvs]
     end = time.monotonic() + timeout
     out = []
@@ -81,7 +81,7 @@ def parse_porcelain(raw):
         if len(e) < 4:
             continue
         out.append(e[3:])
-        if e[0] in 'RC':          # переименование: следующий элемент — старый путь
+        if e[0] in 'RC':  # переименование: следующий элемент — старый путь
             k += 1
     return out
 
@@ -94,7 +94,9 @@ def tops_of(sg, root):
         if os.path.isdir(p) and p not in dirs:
             dirs.append(p)
     seen, lost = [], []
-    for p, r in zip(dirs, run_all([GIT + ['-C', p, 'rev-parse', '--show-toplevel'] for p in dirs], timeout=GIT_TOP_TIMEOUT)):
+    for p, r in zip(
+        dirs, run_all([GIT + ['-C', p, 'rev-parse', '--show-toplevel'] for p in dirs], timeout=GIT_TOP_TIMEOUT)
+    ):
         if r is TIMEOUT:
             lost.append(p)
             continue
@@ -105,12 +107,13 @@ def tops_of(sg, root):
 
 
 def written_1c(sg, root, t0):
-    """Файлы 1С рабочих деревьев, изменённые или новые и записанные не раньше t0: (абсолютные пути, деревья, где git status
-    не ответил)."""
+    """Файлы 1С рабочих деревьев, записанные не раньше t0: (абсолютные пути, деревья, где git status не ответил)."""
     gs = sg.guard_skills()
     tops, lost = tops_of(sg, root)
-    raws = run_all([GIT + ['-C', t, 'status', '--porcelain', '-z', '--untracked-files=all'] for t in tops],
-                   timeout=GIT_STATUS_TIMEOUT)
+    raws = run_all(
+        [GIT + ['-C', t, 'status', '--porcelain', '-z', '--untracked-files=all'] for t in tops],
+        timeout=GIT_STATUS_TIMEOUT,
+    )
     files = []
     lost += [top for top, raw in zip(tops, raws) if raw is None or raw is TIMEOUT]
     for top, raw in zip(tops, raws):
@@ -144,8 +147,7 @@ def save_state(path, st):
 
 
 def replace_retry(tmp, path):
-    """os.replace с повтором: на Windows файл, открытый другим процессом (stop-guard читает состояние на Stop), подменить
-    нельзя, пока его не закроют (PermissionError). Не вышло за все попытки — tmp убирается, ошибка поднимается."""
+    """os.replace с повтором: на Windows файл, открытый другим процессом, не подменить, пока его не закроют."""
     try:
         for k in range(REPLACE_TRIES):
             try:
@@ -167,13 +169,13 @@ def update_state(path, change):
     """Чтение-правка-запись под замком: параллельные команды одного ответа не теряют записи друг друга."""
     os.makedirs(os.path.dirname(path), exist_ok=True)
     lock, fd = path + '.lock', None
-    for _ in range(100):                      # до ~5 с
+    for _ in range(100):  # до ~5 с
         try:
             fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             break
         except FileExistsError:
             try:
-                if time.time() - os.path.getmtime(lock) > 30:   # замок упавшего процесса
+                if time.time() - os.path.getmtime(lock) > 30:  # замок упавшего процесса
                     os.remove(lock)
                     continue
             except OSError:
@@ -211,27 +213,37 @@ def main():
         entry = {'t0': now, 'cmd': cmd_key(str(inp.get('command') or '')), 'sid': sid}
 
         def remember(st):
-            pend = {k: v for k, v in (st.get('_pending') or {}).items()
-                    if isinstance(v, dict) and now - float(v.get('t0') or 0) < PENDING_TTL}
+            pend = {
+                k: v
+                for k, v in (st.get('_pending') or {}).items()
+                if isinstance(v, dict) and now - float(v.get('t0') or 0) < PENDING_TTL
+            }
             pend[tid] = entry
             st['_pending'] = pend
+
         update_state(path, remember)
         if inp.get('run_in_background') and not QUIET_BACKGROUND.search(str(inp.get('command') or '')):
-            sys.stdout.buffer.write(json.dumps({'hookSpecificOutput': {
-                'hookEventName': 'PreToolUse', 'additionalContext': BACKGROUND_HINT}}, ensure_ascii=False).encode('utf-8'))
+            sys.stdout.buffer.write(
+                json.dumps(
+                    {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': BACKGROUND_HINT}},
+                    ensure_ascii=False,
+                ).encode('utf-8')
+            )
         return 0
     if event not in ('PostToolUse', 'PostToolUseFailure'):
         return 0
     pend = update_state(path, lambda st: (st.get('_pending') or {}).pop(tid, None))
     if not isinstance(pend, dict):
         return 0
-    files, lost = written_1c(load_sg(), root, float(pend.get('t0') or 0))      # долгий git status — вне замка
+    files, lost = written_1c(load_sg(), root, float(pend.get('t0') or 0))  # долгий git status — вне замка
     if files:
+
         def arm(st):
             rec = st.setdefault(sid, {})
             rows = rec.get('armed') if isinstance(rec.get('armed'), list) else []
             rows.append({'cmd': pend.get('cmd'), 'files': files, 'ts': time.time()})
             rec['armed'] = rows[-ROWS_MAX:]
+
         update_state(path, arm)
     if lost:
         raise RuntimeError('git status не ответил (ошибка или срок %d с): %s' % (GIT_STATUS_TIMEOUT, ', '.join(lost)))
@@ -242,8 +254,15 @@ if __name__ == '__main__':
     try:
         code = main()
     except Exception as e:
-        sys.stdout.buffer.write(json.dumps({'systemMessage': 'shell-arm: DEGRADED — внутренняя ошибка, запись файлов 1С командой '
-                                            'не проверена: %s' % e}, ensure_ascii=False).encode('utf-8'))
+        sys.stdout.buffer.write(
+            json.dumps(
+                {
+                    'systemMessage': 'shell-arm: DEGRADED — внутренняя ошибка, запись файлов 1С командой '
+                    'не проверена: %s' % e
+                },
+                ensure_ascii=False,
+            ).encode('utf-8')
+        )
         sys.stdout.flush()
         code = 0
     sys.exit(code)

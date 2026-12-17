@@ -1,4 +1,4 @@
-﻿# form-validate v1.36 — Validate 1C managed form
+﻿# form-validate v1.45 — Validate 1C managed form
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 [CmdletBinding(PositionalBinding=$false)]
 param(
@@ -8,7 +8,11 @@ param(
 
 	[switch]$Detailed,
 
-	[int]$MaxErrors = 30
+	[int]$MaxErrors = 30,
+
+	[string]$ContextFormPath,
+
+	[string]$ModulePath
 )
 
 $ErrorActionPreference = "Stop"
@@ -42,10 +46,23 @@ if (-not (Test-Path $FormPath)) {
 	exit 1
 }
 
+if ($ContextFormPath -and -not (Test-Path -LiteralPath $ContextFormPath -PathType Leaf)) {
+	Write-Error "Context form file not found: $ContextFormPath"
+	exit 1
+}
+$contextPath = (Resolve-Path -LiteralPath $(if ($ContextFormPath) { $ContextFormPath } else { $FormPath })).ProviderPath
+if ($ModulePath -and -not (Test-Path -LiteralPath $ModulePath -PathType Leaf)) {
+	Write-Error "Module file not found: $ModulePath"
+	exit 1
+}
+$formModulePath = if ($ModulePath) { $ModulePath } else { Join-Path (Split-Path $contextPath -Parent) "Form/Module.bsl" }
+
+$resolvedFormPath = (Resolve-Path $FormPath).ProviderPath
+
 $xmlDoc = New-Object System.Xml.XmlDocument
 $xmlDoc.PreserveWhitespace = $false
 try {
-	$xmlDoc.Load((Resolve-Path $FormPath).ProviderPath)
+	$xmlDoc.Load($resolvedFormPath)
 } catch {
 	Write-Host "[ERROR] XML parse error: $($_.Exception.Message)"
 	Write-Host ""
@@ -121,7 +138,7 @@ function Get-ExtBodyOwner([string]$bodyPath) {
 # обработка/отчёт. Ближайший побеждает: автономная обработка остаётся автономной, даже если её
 # исходники лежат внутри дерева с Configuration.xml (типовая раскладка проекта: src/cf рядом с
 # src/epf). Иначе её собственные External*-типы считались бы ошибкой.
-$script:dumpAnchor = Find-DumpAnchor (Split-Path (Resolve-Path $FormPath).ProviderPath -Parent)
+$script:dumpAnchor = Find-DumpAnchor (Split-Path $contextPath -Parent)
 $script:isConfigContext = [bool]($script:dumpAnchor -and [System.IO.Path]::GetFileName($script:dumpAnchor) -eq "Configuration.xml")
 
 # --- Counters ---
@@ -130,6 +147,15 @@ $errors = 0
 $warnings = 0
 $stopped = $false
 $script:okCount = 0
+
+# Шапка — перед первой строкой вывода: сразу с -Detailed, иначе при первом ERROR/WARN
+$script:headerShown = $false
+function Write-Header {
+	if ($script:headerShown) { return }
+	$script:headerShown = $true
+	Write-Host "=== Validation: Form.$formName ==="
+	Write-Host ""
+}
 
 function Report-OK {
 	param([string]$msg)
@@ -140,6 +166,7 @@ function Report-OK {
 function Report-Error {
 	param([string]$msg)
 	$script:errors++
+	Write-Header
 	Write-Host "[ERROR] $msg"
 	if ($script:errors -ge $MaxErrors) {
 		$script:stopped = $true
@@ -149,6 +176,7 @@ function Report-Error {
 function Report-Warn {
 	param([string]$msg)
 	$script:warnings++
+	Write-Header
 	Write-Host "[WARN]  $msg"
 }
 
@@ -165,10 +193,84 @@ function Get-FormatRank([string]$ver) {
 	return 0
 }
 
+# Чужой файл → подсказка правильного валидатора. Общий эталон (семья foreign_validator_hint);
+# тело копируется во все *-validate без изменений. Возвращает $null, если корень не распознан
+# или неоднозначен (Configuration без маркеров или с обоими наборами).
+function Get-ForeignValidatorHint($Root, $Path) {
+	if (-not $Root) { return $null }
+	$mdNs = "http://v8.1c.ru/8.3/MDClasses"
+	$mxNs = "http://v8.1c.ru/8.2/data/spreadsheet"
+	$mxDocNs = "http://v8.1c.ru/spreadsheet/document"
+	$typeHints = @{
+		"ExternalDataProcessor" = @("an external data processor", "epf-validate")
+		"ExternalReport"        = @("an external report", "erf-validate")
+		"Subsystem"             = @("a subsystem", "subsystem-validate")
+		"XDTOPackage"           = @("an XDTO package", "xdto-validate")
+	}
+	$rootHints = @{
+		"Form"                  = @("a managed form", "form-validate")
+		"Rights"                = @("a role", "role-validate")
+		"CommandInterface"      = @("a command interface", "interface-validate")
+		"DataCompositionSchema" = @("a data composition schema", "skd-validate")
+	}
+	$rootName = $Root.LocalName
+	$rootNs = $Root.NamespaceURI
+	$family = $null
+	$skill = $null
+	if ($rootName -eq "MetaDataObject" -and $rootNs -eq $mdNs) {
+		$typeNodes = @()
+		foreach ($c in $Root.ChildNodes) {
+			if ($c.NodeType -eq 'Element' -and $c.NamespaceURI -eq $mdNs) { $typeNodes += $c }
+		}
+		if ($typeNodes.Count -ne 1) { return $null }
+		$typeName = $typeNodes[0].LocalName
+		if ($typeName -eq "Configuration") {
+			$props = $null
+			foreach ($c in $typeNodes[0].ChildNodes) {
+				if ($c.NodeType -eq 'Element' -and $c.LocalName -ceq "Properties" -and $c.NamespaceURI -eq $mdNs) { $props = $c; break }
+			}
+			$hasExt = $false
+			$hasBase = $false
+			if ($props) {
+				foreach ($p in $props.ChildNodes) {
+					if ($p.NodeType -ne 'Element') { continue }
+					if ($p.LocalName -ceq "ObjectBelonging" -or $p.LocalName -ceq "ConfigurationExtensionPurpose") { $hasExt = $true }
+					if ($p.LocalName -ceq "CompatibilityMode" -or $p.LocalName -ceq "DataLockControlMode" -or $p.LocalName -ceq "ObjectAutonumerationMode") { $hasBase = $true }
+				}
+			}
+			if ($hasExt -and -not $hasBase) { $family = "a configuration extension root"; $skill = "cfe-validate" }
+			elseif ($hasBase -and -not $hasExt) { $family = "a configuration root"; $skill = "cf-validate" }
+			else { return $null }
+		} elseif ($typeHints.ContainsKey($typeName)) {
+			$family = $typeHints[$typeName][0]
+			$skill = $typeHints[$typeName][1]
+		} else {
+			$family = "a metadata object"
+			$skill = "meta-validate"
+		}
+	} elseif ((($rootName -ceq "document") -and ($rootNs -eq $mxNs)) -or (($rootName -ceq "SpreadsheetDocument") -and ($rootNs -eq $mxDocNs))) {
+		$family = "a spreadsheet document"
+		$skill = "mxl-validate"
+	} elseif ($rootHints.ContainsKey($rootName)) {
+		$family = $rootHints[$rootName][0]
+		$skill = $rootHints[$rootName][1]
+	} else {
+		return $null
+	}
+	$invoke = if ($Path) { "use /$skill `"$Path`"" } else { "use /$skill" }
+	return [pscustomobject]@{
+		Family  = $family
+		Skill   = $skill
+		Error   = "1. Wrong validator: this is $family — $invoke"
+		Warning = "1. Wrong validator: this is $family — $invoke; only the basic structure was checked here"
+	}
+}
+
 # --- Form name from path ---
 
-$formName = [System.IO.Path]::GetFileNameWithoutExtension($FormPath)
-$parentDir = [System.IO.Path]::GetDirectoryName($FormPath)
+$displayPath = if ($ContextFormPath) { $contextPath } else { $FormPath }
+$formName = [System.IO.Path]::GetFileNameWithoutExtension($displayPath)
+$parentDir = [System.IO.Path]::GetDirectoryName($displayPath)
 if ($parentDir) {
 	$extDir = [System.IO.Path]::GetFileName($parentDir)
 	if ($extDir -eq "Ext") {
@@ -177,9 +279,15 @@ if ($parentDir) {
 	}
 }
 
-if ($Detailed) {
-	Write-Host "=== Validation: $formName ==="
+if ($Detailed) { Write-Header }
+
+$foreignHint = Get-ForeignValidatorHint $root $resolvedFormPath
+if ($foreignHint -and $foreignHint.Skill -ne "form-validate") {
+	Report-Error $foreignHint.Error
+	$checks = $script:okCount + $errors + $warnings
 	Write-Host ""
+	Write-Host "=== Result: $errors errors, $warnings warnings ($checks checks) ==="
+	exit 1
 }
 
 # Early BaseForm detection (used in Check 5 to skip base element DataPath validation)
@@ -927,29 +1035,30 @@ if (-not $stopped) {
 	$typeNodes = $root.SelectNodes("//v8:Type", $nsMgr)
 	$typeOk = $true
 	$typeChecked = 0
-	$typeInvalid = 0
+	# Имена типов XDTO регистрозависимы: сравнение везде с учётом регистра (-cin/-ceq/-cmatch)
 	foreach ($tn in $typeNodes) {
+		if ($stopped) { break }
 		$tv = $tn.InnerText.Trim()
 		if (-not $tv) { continue }
 		$typeChecked++
-		if ($tv -in $knownInvalidTypes) {
+		if ($tv -cin $knownInvalidTypes) {
 			Report-Error "12. Type '$tv': invalid runtime/UI type (not valid in XDTO schema)"
-			$typeOk = $false; $typeInvalid++
+			$typeOk = $false
 			continue
 		}
-		if ($tv -in $validClosedTypes) { continue }
-		if ($tv -match '^cfg:(.+)$') {
+		if ($tv -cin $validClosedTypes) { continue }
+		if ($tv -cmatch '^cfg:(.+)$') {
 			$cfgVal = $Matches[1]
 			# Тип без имени объекта: динамический список, набор констант, любой отчёт — ровно те три,
 			# что встречаются в формах корпуса (УТ, ERP, БП, УНФ); иное без имени — вероятная опечатка
 			if ($cfgVal -cin @("DynamicList", "ConstantsSet", "ReportObject")) { continue }
-			if ($cfgVal -match '^([^.]+)\.') {
+			if ($cfgVal -cmatch '^([^.]+)\.') {
 				$pfx = $Matches[1]
-				if ($pfx -in $validCfgPrefixes) {
+				if ($pfx -cin $validCfgPrefixes) {
 					# ExternalDataProcessorObject/ExternalReportObject valid only for EPF/ERF, not config
-					if ($script:isConfigContext -and ($pfx -eq "ExternalDataProcessorObject" -or $pfx -eq "ExternalReportObject")) {
+					if ($script:isConfigContext -and ($pfx -ceq "ExternalDataProcessorObject" -or $pfx -ceq "ExternalReportObject")) {
 						Report-Error "12. Type '$tv': External* type in configuration context (use DataProcessorObject/ReportObject instead)"
-						$typeOk = $false; $typeInvalid++
+						$typeOk = $false
 					}
 					continue
 				}
@@ -1023,8 +1132,7 @@ if (-not $stopped) {
 
 if (-not $stopped) {
 	$formVer = $root.GetAttribute("version")
-	$formFull = (Resolve-Path $FormPath).ProviderPath
-	$ownerPath = Get-ExtBodyOwner $formFull
+	$ownerPath = Get-ExtBodyOwner $contextPath
 	$ownerVer = if ($ownerPath) { Get-RootVersion $ownerPath } else { $null }
 	$dumpVer = if ($script:dumpAnchor) { Get-RootVersion $script:dumpAnchor } else { $null }
 
@@ -2352,9 +2460,8 @@ function Get-ModuleOutline([string[]]$lines) {
 $script:handlerArgPrefix = '(?:(?:ПодключитьОбработчикОжидания|AttachIdleHandler|ОписаниеОповещения|NotifyDescription)\s*\((?<a>[^,]*)|(?:УстановитьДействие|SetAction)\s*\([^,]*,(?<a>[^,]*)|\.(?:Действие|Action)\s*=(?<a>[^;]*))$'
 
 if (-not $stopped) {
-	$modulePath = Join-Path (Split-Path (Resolve-Path $FormPath).ProviderPath -Parent) "Form/Module.bsl"
-	$moduleText = if (Test-Path -LiteralPath $modulePath) { Read-ModuleText $modulePath } else { $null }
-	if (-not (Test-Path -LiteralPath $modulePath)) {
+	$moduleText = if (Test-Path -LiteralPath $formModulePath) { Read-ModuleText $formModulePath } else { $null }
+	if (-not (Test-Path -LiteralPath $formModulePath)) {
 		Report-OK "22. Form module handlers: no module — skipped"
 	} elseif ($null -eq $moduleText) {
 		Report-Warn "22. Form module is not UTF-8 — handlers are not checked"
@@ -2481,11 +2588,10 @@ function Get-FormAttributeMap {
 # с указанным именем уже определена». Загрузка XML и обновление конфигурации этого не показывают — ошибка
 # всплывает при первом обращении к форме. Локальная Перем в процедуре реквизит перекрывает, это допустимо.
 if (-not $stopped) {
-	$modulePath = Join-Path (Split-Path (Resolve-Path $FormPath).ProviderPath -Parent) "Form/Module.bsl"
-	if (-not (Test-Path -LiteralPath $modulePath)) {
+	if (-not (Test-Path -LiteralPath $formModulePath)) {
 		Report-OK "24. Module variables: no module — skipped"
 	} else {
-		$moduleText = Read-ModuleText $modulePath
+		$moduleText = Read-ModuleText $formModulePath
 		if ($null -eq $moduleText) {
 			Report-Warn "24. Form module is not UTF-8 — module variables are not checked"
 		} else {
@@ -2549,6 +2655,67 @@ if (-not $stopped) {
 		}
 		if ($check25Ok) { Report-OK "25. Conditional appearance fields: rooted at form attributes" }
 	}
+}
+
+# --- Check 26: значение ссылки в отборе/параметре (dcscor:DesignTimeValue) ---
+# Вид "Enum.X.EnumValue.Y" (формат списка выбора) платформа здесь не разрешает: загрузка проходит,
+# значение остаётся строкой, и условие с ним никогда не выполняется (замер 8.3.24).
+if (-not $stopped) {
+	$check26Ok = $true
+	foreach ($n in $xmlDoc.SelectNodes("//*[@xsi:type]", $nsMgr)) {
+		if (-not $n.GetAttribute("type", "http://www.w3.org/2001/XMLSchema-instance").EndsWith(':DesignTimeValue')) { continue }
+		$v = $n.InnerText.Trim()
+		if ($v -match '^(Enum|Перечисление)\.([^.]+)\.(EnumValue|ЗначениеПеречисления)\.(.+)$') {
+			$fixed = "Перечисление." + $Matches[2] + "." + $Matches[4]
+			Report-Error "26. Design-time value '$v' — the platform does not resolve the EnumValue form here, the condition never matches; write '$fixed'"
+			$check26Ok = $false
+		}
+	}
+	if ($check26Ok) { Report-OK "26. Design-time values: resolvable" }
+}
+
+# --- Check 27: имена цветов web:/win: — из палитры платформы ---
+# Палитры — таблицы платформы (core83/core85.dll, одинаковы 8.3.20…8.5). Имя вне палитры — загрузка
+# отвергает Form.xml целиком («Исключение XDTO»). Регистр платформа не различает (web:red → web:Red).
+$script:webColors = @(
+	'AliceBlue','AntiqueWhite','Aqua','Aquamarine','Azure','Beige','Bisque','Black','BlanchedAlmond','Blue',
+	'BlueViolet','Brown','BurlyWood','CadetBlue','Chartreuse','Chocolate','Coral','CornFlowerBlue','CornSilk','Cream',
+	'Crimson','Cyan','DarkBlue','DarkCyan','DarkGoldenRod','DarkGray','DarkGreen','DarkKhaki','DarkMagenta','DarkOliveGreen',
+	'DarkOrange','DarkOrchid','DarkRed','DarkSalmon','DarkSeaGreen','DarkSlateBlue','DarkSlateGray','DarkTurquoise','DarkViolet','DeepPink',
+	'DeepSkyBlue','DimGray','DodgerBlue','FireBrick','FloralWhite','ForestGreen','Fuchsia','Gainsboro','GhostWhite','Gold',
+	'Goldenrod','Gray','Green','GreenYellow','HoneyDew','HotPink','IndianRed','Indigo','Ivory','Khaki',
+	'Lavender','LavenderBlush','LawnGreen','LemonChiffon','LightBlue','LightCoral','LightCyan','LightGoldenRod','LightGoldenRodYellow','LightGray',
+	'LightGreen','LightPink','LightSalmon','LightSeaGreen','LightSkyBlue','LightSlateGray','LightSlateBlue','LightSteelBlue','LightYellow','Lime',
+	'LimeGreen','Linen','Magenta','Maroon','MediumAquaMarine','MediumBlue','MediumGray','MediumGreen','MediumOrchid','MediumPurple',
+	'MediumSeaGreen','MediumSlateBlue','MediumSpringGreen','MediumTurquoise','MediumVioletRed','MidnightBlue','MintCream','MistyRose','Moccasin','NavajoWhite',
+	'Navy','OldLace','Olive','Olivedrab','Orange','OrangeRed','Orchid','PaleGoldenrod','PaleGreen','PaleTurquoise',
+	'PaleVioletRed','PapayaWhip','PeachPuff','Peru','Pink','Plum','PowderBlue','Purple','Red','RosyBrown',
+	'RoyalBlue','SaddleBrown','Salmon','SandyBrown','Seagreen','SeaShell','Sienna','Silver','SkyBlue','SlateBlue',
+	'SlateGray','Snow','SpringGreen','SteelBlue','Tan','Teal','Thistle','Tomato','Turquoise','Violet',
+	'VioletRed','Wheat','White','WhiteSmoke','Yellow','YellowGreen'
+)
+$script:winColors = @(
+	'ScrollBar','Desktop','ActiveTitleBar','InactiveTitleBar','MenuBar','WindowBackground','WindowFrame','MenuItemText','WindowText','ActiveTitleBarText',
+	'ActiveBorder','InactiveBorder','ApplicationWorkspace','Highlight','HighlightText','ButtonFace','ButtonShadow','DisabledText','ButtonText','InactiveTitleBarText',
+	'ButtonHighlight','ButtonDarkShadow','ButtonLightShadow','ToolTipText','ToolTip','HotLight','GradientActiveCaption','GradientInactiveCaption','MiddleGradientActiveCaption','MiddleGradientInactiveCaption'
+)
+if (-not $stopped) {
+	$check27Ok = $true
+	$seen27 = @{}
+	foreach ($n in $xmlDoc.SelectNodes("//*[not(*)]", $nsMgr)) {
+		$xt = $n.GetAttribute("type", "http://www.w3.org/2001/XMLSchema-instance")
+		if (-not ($xt.EndsWith(':Color') -or $n.LocalName.EndsWith('Color'))) { continue }
+		$v = $n.InnerText.Trim()
+		if ($v -notmatch '^(web|win):(\w+)$' -or $seen27.ContainsKey($v)) { continue }
+		$seen27[$v] = $true
+		$palette = if ($Matches[1] -eq 'web') { $script:webColors } else { $script:winColors }
+		if ($palette -notcontains $Matches[2]) {
+			$hint = if ($Matches[1] -eq 'win' -and $Matches[2] -eq 'GrayText') { " (the platform name is win:DisabledText)" } else { "" }
+			Report-Error "27. Color '$v' is not in the platform $($Matches[1]): palette$hint — the platform rejects the whole form on load"
+			$check27Ok = $false
+		}
+	}
+	if ($check27Ok) { Report-OK "27. Color names: in platform palettes" }
 }
 
 # --- Summary ---

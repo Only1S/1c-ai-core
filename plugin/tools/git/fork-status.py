@@ -1,24 +1,9 @@
-"""Карта форков конфигурации одним взглядом: где каждая ветка-форк относительно ствола.
+"""Карта форков конфигурации: где каждая ветка хаба относительно ствола — отставание, свои коммиты, последний коммит.
+Хаб — --hub, иначе ONEC_GIT_HUB, иначе origin клона. Коды выхода: 0 — карта показана; 1 — хаб не найден; 2 — параметры.
 
-По каждой ветке хаба, кроме ствола: на сколько коммитов отстаёт от ствола, есть ли свои коммиты
-(или форк уже влит в ствол), последний коммит (хэш и давность) и его тема. Таблица — как у прежней
-версии (Format-Table -AutoSize -Wrap): ширина колонок по содержимому, длинная тема переносится
-по ширине консоли, ветки — в порядке сортировки Windows без учёта регистра.
-Config-agnostic: хаб берётся из --hub, иначе из переменной окружения ONEC_GIT_HUB, иначе origin
-клона в текущей папке; если дан каталог клона — берётся его origin.
-
-Запуск:
-    python fork-status.py --hub D:/GIT/<конфиг>.git
-    python fork-status.py                          (из клона: хаб = его origin)
-
-    --hub    путь к bare-хабу (или каталог клона с origin=хаб)
-    --trunk  ствол-интегратор (по умолчанию main)
-    --fetch  принимается для совместимости и ничего не делает (в прежней версии тоже не был реализован)
-
-Читает: хаб (git for-each-ref, rev-list, merge-base, log), origin клона. Ничего не пишет.
-Коды выхода: 0 — карта показана; 1 — хаб не задан, не найден или в нём нет ветки ствола;
-2 — ошибка параметров командной строки.
+    python fork-status.py [--hub D:/GIT/<конфиг>.git] [--trunk main]
 """
+
 import argparse
 import functools
 import os
@@ -47,7 +32,7 @@ def say(m=''):
 
 
 def git(*args):
-    """git … из текущей папки: (код, строки stdout). stderr гасится, как 2>$null у прежней версии."""
+    """git … из текущей папки: (код, строки stdout), stderr гасится."""
     try:
         r = subprocess.run(['git'] + list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except OSError:
@@ -59,7 +44,7 @@ def git(*args):
 
 
 def text(lines):
-    """Вывод команды одной строкой — так PowerShell подставляет массив строк в текст."""
+    """Вывод команды одной строкой через пробел."""
     return ' '.join(lines)
 
 
@@ -69,17 +54,28 @@ def _windows_compare():
         return None
     try:
         import ctypes
+
         f = ctypes.WinDLL('kernel32').CompareStringEx
     except (OSError, AttributeError):
         return None
-    f.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_wchar_p, ctypes.c_int, ctypes.c_wchar_p,
-                  ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    f.argtypes = [
+        ctypes.c_wchar_p,
+        ctypes.c_uint32,
+        ctypes.c_wchar_p,
+        ctypes.c_int,
+        ctypes.c_wchar_p,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
     f.restype = ctypes.c_int
 
     def cmp(a, b, locale=None):
-        # locale None — культура пользователя (Sort-Object), '' — инвариантная (оператор -ne)
+        # locale None — культура пользователя (сортировка), '' — инвариантная (сравнение имён)
         r = f(locale, IGNORE_CASE, a, -1, b, -1, None, None, None)
         return ((a > b) - (a < b)) if r == 0 else r - 2
+
     return cmp
 
 
@@ -99,19 +95,31 @@ def same_name(a, b):
 
 
 def console_buffer_width():
-    """Ширина буфера консоли Windows ($Host.UI.RawUI.BufferSize.Width) — и при перенаправленном выводе; 0 — не узнать."""
+    """Ширина буфера консоли Windows, в том числе при перенаправленном выводе; 0 — не узнать."""
     try:
         import ctypes
         from ctypes import wintypes
 
         class Info(ctypes.Structure):
-            _fields_ = [('dwSize', wintypes._COORD), ('dwCursorPosition', wintypes._COORD),
-                        ('wAttributes', wintypes.WORD), ('srWindow', wintypes.SMALL_RECT),
-                        ('dwMaximumWindowSize', wintypes._COORD)]
+            _fields_ = [
+                ('dwSize', wintypes._COORD),
+                ('dwCursorPosition', wintypes._COORD),
+                ('wAttributes', wintypes.WORD),
+                ('srWindow', wintypes.SMALL_RECT),
+                ('dwMaximumWindowSize', wintypes._COORD),
+            ]
+
         k32 = ctypes.WinDLL('kernel32')
         k32.CreateFileW.restype = wintypes.HANDLE
-        k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
-                                    wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        k32.CreateFileW.argtypes = [
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+        ]
         k32.GetConsoleScreenBufferInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(Info)]
         k32.CloseHandle.argtypes = [wintypes.HANDLE]
         # GENERIC_READ|GENERIC_WRITE, FILE_SHARE_READ|FILE_SHARE_WRITE, OPEN_EXISTING
@@ -136,8 +144,7 @@ def line_width():
 
 
 def fit_widths(widths, total):
-    """Подогнать ширины под строку, как Format-Table: правую колонку ужать, а если в ней не останется
-    и одной клетки — скрыть (0) и ужимать следующую слева."""
+    """Подгоняет ширины под строку, как Format-Table: правую колонку ужать, не влезла — скрыть (0) и ужимать соседнюю."""
     w = list(widths)
     while True:
         vis = [i for i, x in enumerate(w) if x > 0]
@@ -157,7 +164,7 @@ def chunks(s, width):
     """Перенос значения по ширине колонки — посимвольно, как Format-Table -Wrap в русской культуре."""
     if len(s) <= width:
         return [s]
-    return [s[i:i + width] for i in range(0, len(s), width)]
+    return [s[i : i + width] for i in range(0, len(s), width)]
 
 
 def render(rows, total):
@@ -173,6 +180,7 @@ def render(rows, total):
         parts = [chunks(cells[i], w[i]) for i in vis]
         for j in range(max(len(p) for p in parts)):
             out.append(' '.join((p[j] if j < len(p) else '').ljust(w[i]) for p, i in zip(parts, vis)).rstrip())
+
     emit(COLUMNS)
     emit(['-' * min(len(c), w[i]) for i, c in enumerate(COLUMNS)])
     for r in rows:
@@ -202,10 +210,11 @@ def main():
 
     hub = resolve_hub(a.hub)
     if not hub:
-        say('Хаб не задан. Укажи --hub <путь к *.git>, задай переменную окружения ONEC_GIT_HUB, '
-            'либо запусти из клона (origin=хаб).')
+        say(
+            'Хаб не задан. Укажи --hub <путь к *.git>, задай переменную окружения ONEC_GIT_HUB, '
+            'либо запусти из клона (origin=хаб).'
+        )
         return 1
-    # нормализуем: если дали каталог клона — возьмём его origin
     if os.path.exists(os.path.join(hub, '.git')):
         code, out = git('-C', hub, 'remote', 'get-url', 'origin')
         if code == 0:
@@ -226,8 +235,9 @@ def main():
     say('Ствол: %s = %s  (%s)' % (trunk, trunk_tip, text(git(gd, 'log', '-1', '--format=%s', trunk)[1])))
     say()
 
-    names = sort_names([b for b in git(gd, 'for-each-ref', '--format=%(refname:short)', 'refs/heads')[1]
-                        if not same_name(b, trunk)])
+    names = sort_names(
+        [b for b in git(gd, 'for-each-ref', '--format=%(refname:short)', 'refs/heads')[1] if not same_name(b, trunk)]
+    )
     rows = []
     for b in names:
         lr = re.split(r'\s+', text(git(gd, 'rev-list', '--left-right', '--count', '%s...%s' % (trunk, b))[1]))
@@ -239,8 +249,15 @@ def main():
             rel = '%s своих' % own
         else:
             rel = '-'
-        rows.append((b, behind, rel, text(git(gd, 'log', '-1', '--format=%h %cr', b)[1]),
-                     text(git(gd, 'log', '-1', '--format=%s', b)[1])))
+        rows.append(
+            (
+                b,
+                behind,
+                rel,
+                text(git(gd, 'log', '-1', '--format=%h %cr', b)[1]),
+                text(git(gd, 'log', '-1', '--format=%s', b)[1]),
+            )
+        )
     if rows:
         say()
         for line in render(rows, line_width()):

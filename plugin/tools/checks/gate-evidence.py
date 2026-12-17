@@ -1,37 +1,9 @@
-"""gate-evidence.py — след прогона проверок и СНЯТИЕ взведённого гейта качества.
+"""След прогона проверок (проверено · пропущено · НЕ проверено) в logs/gate-evidence.md и снятие взвода гейта качества.
+Без --checked и --not-verified след не пишется: след без содержания — подлог. Код 1 — только со --strict при FAIL.
 
-Зачем. full-checker-set-before-done п.9 требует отчёт из трёх категорий (проверено · пропущено ·
-НЕ проверено), но носителем был текст ответа: после сессии от него не оставалось ничего, и
-«прогнал ли я полный сет по этой правке» нельзя было ни проверить, ни опровергнуть. Скрипт даёт
-следу файловый носитель и одновременно снимает взвод, который поставил контур 1 (правка .bsl).
-Приём следа с машиночитаемыми строками — Romandredan/1c-quality-gate (MIT, (c) 2026 romandredan,
-их `quality evidence`); формат и код наши, категории — наши собственные из п.9.
-
-Взвод ставит plugin/hooks/validate-bsl.py (PostToolUse на .bsl), читает stop-guard в конце хода.
-
-Запуск:
-    python tools/checks/gate-evidence.py --checked "bsl-analyzer: чисто" --not-verified "компиляция: нет тестовой базы"
-    python tools/checks/gate-evidence.py --list
-
-Параметры (каждый списочный принимает несколько значений и может повторяться):
-    --checked <строки>       что ПРОВЕРЕНО: инструмент и результат («bsl-analyzer: чисто»)
-    --skipped <строки>       что ПРОПУЩЕНО и почему («XML не затронут»)
-    --not-verified <строки>  что НЕ проверено и почему («нет тестовой базы») — категория обязательна,
-                             и пустой она быть не может, если что-то применимо и не выполнено
-    --files <пути>           какие файлы закрываются следом; по умолчанию — все взведённые
-    --session-id <ид>        сессия (по умолчанию из CLAUDE_SESSION_ID; без неё — все сессии сразу)
-    --root <папка>           корень, где лежит logs/ (по умолчанию — папка проекта CLAUDE_PROJECT_DIR, без неё — корень ядра;
-                             в плагине скрипт лежит в tools/checks/ и пишет в logs/ проекта; --root нужен регрессу contour-tests §18)
-    --list                   только показать взведённое, ничего не писать
-    --strict                 код выхода 1, если есть FAIL
-Без --checked и без --not-verified скрипт ОТКАЗЫВАЕТСЯ писать след: след без содержания — подлог.
-
-Читает:  <корень>/logs/gate-state.json (взведённые правки по сессиям), <корень>/logs/gate-evidence.md.
-Пишет:   <корень>/logs/gate-evidence.md (дописывает прогон), <корень>/logs/gate-state.json (снятый взвод).
-         Каталог logs/ в .gitignore; файлы — UTF-8 без BOM, переводы строк LF.
-Коды выхода: 0 — без --strict всегда и со --strict без FAIL; 1 — со --strict и есть FAIL
-(след без содержания, сбой записи). --list всегда завершается кодом 0.
+    python tools/checks/gate-evidence.py --checked "<инструмент: итог>" --not-verified "<что и почему>" | --list
 """
+
 import argparse
 import datetime
 import json
@@ -73,18 +45,16 @@ def is_rooted(p):
 
 
 def rel_path(p, root):
-    """Путь в следе — ТОЛЬКО относительно корня. Абсолютный означал бы, что в logs/gate-evidence.md
-    попадает каталог профиля пользователя (гейт утечек health-check срабатывает на этом законно).
-    Вне корня каталоги не пишем — для снятия взвода хватает имени."""
+    """Путь в следе — только относительно корня, вне корня — имя: абсолютный унёс бы в лог каталог профиля."""
     if not p or not is_rooted(p):
         return p
-    if p[:len(root)].lower() == root.lower():
-        return p[len(root):].lstrip('\\/')
+    if p[: len(root)].lower() == root.lower():
+        return p[len(root) :].lstrip('\\/')
     return ntpath.basename(p.rstrip('\\/'))
 
 
 def find_key(state, key):
-    """Ключ сессии без учёта регистра (в старой версии состояние — хеш-таблица PowerShell)."""
+    """Ключ сессии без учёта регистра — как у хеш-таблицы PowerShell."""
     low = key.lower()
     for k in state:
         if k.lower() == low:
@@ -103,8 +73,7 @@ def unique_flat(state):
 
 
 def no_ci_dupes(pairs):
-    # ConvertFrom-Json (PS 5.1) отвергает ключи, совпадающие лишь без учёта регистра («a» и «A»), —
-    # состояние тогда не разобрано; точный повтор («a» и «a») принимает, побеждает последний — как dict(pairs)
+    # как ConvertFrom-Json в PS 5.1: ключи, равные без учёта регистра, — отказ; точный повтор — побеждает последний
     seen = {}
     for k, _ in pairs:
         low = k.lower()
@@ -142,8 +111,7 @@ def main():
     files = [rel_path(p, root) for p in (args.files or []) if p]
 
     session_id = args.session_id or os.environ.get('CLAUDE_SESSION_ID', '')
-    # Claude Code номер сессии командам не передаёт (ревизия Р-31): без --session-id работаем по всем сессиям
-    # сразу — отметка снимается по файлу, в какой бы сессии её ни поставили.
+    # Claude Code номер сессии командам не передаёт: без --session-id отметка снимается по файлу во всех сессиях
     all_sessions = not session_id
     scope = 'во всех сессиях' if all_sessions else 'в сессии %s' % session_id
     if not session_id:
@@ -175,7 +143,9 @@ def main():
         g.exit(False)
 
     if not checked and not not_verified:
-        g.bad('след не записан: нужен хотя бы --checked или --not-verified. След без содержания — подлог (full-checker-set-before-done п.3)')
+        g.bad(
+            'след не записан: нужен хотя бы --checked или --not-verified. След без содержания — подлог (full-checker-set-before-done п.3)'
+        )
         g.summary()
         g.exit(args.strict)
 
@@ -185,8 +155,12 @@ def main():
 
     # --- запись следа ---------------------------------------------------------
     stamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    lines = ['', '## Прогон %s · сессия %s' % (stamp, session_id), '',
-             '[gate scope: files=%d, list=%s]' % (len(target), '|'.join(as_text(t) for t in target))]
+    lines = [
+        '',
+        '## Прогон %s · сессия %s' % (stamp, session_id),
+        '',
+        '[gate scope: files=%d, list=%s]' % (len(target), '|'.join(as_text(t) for t in target)),
+    ]
     lines += ['[gate checked: %s]' % c for c in checked]
     lines += ['[gate skipped: %s]' % s for s in skipped]
     lines += ['[gate not_verified: %s]' % n for n in not_verified]
@@ -200,18 +174,21 @@ def main():
         except OSError:
             prev = ''
     if not prev:
-        prev = ('# След прогонов проверок (гейт качества)\n\n'
-                'Файл дописывается скриптом tools\\checks\\gate-evidence.py; каталог logs\\ в .gitignore.')
+        prev = (
+            '# След прогонов проверок (гейт качества)\n\n'
+            'Файл дописывается скриптом tools\\checks\\gate-evidence.py; каталог logs\\ в .gitignore.'
+        )
     try:
         os.makedirs(logs, exist_ok=True)
         textio.write(ev_path, prev.rstrip() + '\n' + '\n'.join(lines) + '\n', bom=False)
     except OSError as e:
-        # старая версия здесь печатала исключение и всё равно рапортовала «след записан»
         g.bad('след не записан: logs\\gate-evidence.md — %s' % e)
         g.summary()
         g.exit(args.strict)
-    g.ok('след записан: logs\\gate-evidence.md (проверено: %d, пропущено: %d, НЕ проверено: %d)'
-         % (len(checked), len(skipped), len(not_verified)))
+    g.ok(
+        'след записан: logs\\gate-evidence.md (проверено: %d, пропущено: %d, НЕ проверено: %d)'
+        % (len(checked), len(skipped), len(not_verified))
+    )
 
     # --- снятие взвода --------------------------------------------------------
     if target and armed:

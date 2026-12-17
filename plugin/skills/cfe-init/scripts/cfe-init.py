@@ -81,6 +81,8 @@ def main():
     version = args.Version
     vendor = args.Vendor
     compat = args.CompatibilityMode
+    run_mode = 'ManagedApplication'  # правка ядра (06.12.2026): с -ConfigPath — из основной конфигурации
+    use_purposes = ['PlatformApplication']
 
     # --- Resolve output dir ---
     if not os.path.isabs(output_dir):
@@ -187,6 +189,18 @@ def main():
             else:
                 ifc_mode = "TaxiEnableVersion8_2"
                 print(f"[WARN] InterfaceCompatibilityMode not found in base config, using default: {ifc_mode}")
+            # правка ядра (06.12.2026): основной режим запуска и назначение использования — контролируемые свойства
+            # (ИТС, гл. 30): ManagedApplication у расширения обычного приложения не даёт ему подключиться
+            rm_node = base_cfg_root.find('.//md:Configuration/md:Properties/md:DefaultRunMode', ns)
+            if rm_node is not None and (rm_node.text or "").strip():
+                run_mode = rm_node.text.strip()
+                print(f"[INFO] Base config DefaultRunMode: {run_mode}")
+            up_node = base_cfg_root.find('.//md:Configuration/md:Properties/md:UsePurposes', ns)
+            if up_node is not None:
+                _ups = [(v.text or "").strip() for v in up_node if (v.text or "").strip()]
+                if _ups:
+                    use_purposes = _ups
+                    print(f"[INFO] Base config UsePurposes: {', '.join(use_purposes)}")
         except Exception:
             print(f"[WARN] Could not parse base config, using default CompatibilityMode: {compat}")
             ifc_mode = "TaxiEnableVersion8_2"
@@ -278,6 +292,8 @@ def main():
 \t\t\t\t<xr:ObjectId>{co[i]}</xr:ObjectId>
 \t\t\t</xr:ContainedObject>\n"""
 
+    use_purposes_xml = ''.join(f'\t\t\t\t<v8:Value xsi:type="app:ApplicationUsePurpose">{esc_xml_text(p)}</v8:Value>\n'
+                               for p in use_purposes)
     cfg_xml = f'''<?xml version="1.0" encoding="UTF-8"?>
 <MetaDataObject {xmlns_decl} version="{format_version}">
 \t<Configuration uuid="{uuid_cfg}">
@@ -292,10 +308,9 @@ def main():
 \t\t\t<KeepMappingToExtendedConfigurationObjectsByIDs>true</KeepMappingToExtendedConfigurationObjectsByIDs>
 \t\t\t<NamePrefix>{esc_xml_text(name_prefix)}</NamePrefix>
 \t\t\t<ConfigurationExtensionCompatibilityMode>{compat}</ConfigurationExtensionCompatibilityMode>
-\t\t\t<DefaultRunMode>ManagedApplication</DefaultRunMode>
+\t\t\t<DefaultRunMode>{esc_xml_text(run_mode)}</DefaultRunMode>
 \t\t\t<UsePurposes>
-\t\t\t\t<v8:Value xsi:type="app:ApplicationUsePurpose">PlatformApplication</v8:Value>
-\t\t\t</UsePurposes>
+{use_purposes_xml}\t\t\t</UsePurposes>
 \t\t\t<ScriptVariant>Russian</ScriptVariant>
 \t\t\t{default_roles_el}
 \t\t\t{vendor_el}

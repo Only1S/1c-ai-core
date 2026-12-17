@@ -1,30 +1,30 @@
 # contours.sha256 — реестр контуров принуждения: имя|sha256|описание (генератор tools/indexes/gen-contour-registry.py, руками не править)
-answer-feedback.py|b278c76381472df8c3fd025d4c97e912da229d12acfd270124c32c621d51974f|UserPromptSubmit: подсказка в следующем ходе — что проверки конца хода отметили в прошлых ответах этой сессии.
-ask-guard.tsx|b33c7b4cc4471bc7544a52b4e882b2b775188800ea4132c32b402af66b0ec8c1|// Мод «спросить вместо запрета» (М-2): отказ барьера guard-destructive с пометкой «Если это осознанное решение — выполни вручную сам»
-change-profile.py|550cc0013363915b90a4526946eab9b6da45e9670c4f3302335a4fd8a0bb2778|change-profile.py — профиль правки 1С по ТРЁМ осям, с фиксацией того, что подняло глубину.
-commit-rules.tsx|eb03b35cbbc29181ded5c80497479504789f327048a512694f7a3c83e71cc180|// Мод «правила коммита» (М-3): движок не просит модель добавлять строку Co-Authored-By в сообщение коммита и подпись
-enrich-code-facts.py|73376c931635566ba9e82506b542bbe5f219779692dfce5ccc35bce972b66bf1|PreToolUse на Grep: подмешать факты из индекса кода (code-index), ничего не запрещая.
-failure-streak.py|a533bbe98f0a20c781862bcc22ecf6d912d7cb25dd80604908d5f9c4f8028b23|PostToolUseFailure: стоп при повторных сбоях инструментов — 3 подряд подсказка сменить подход, 5 — остановиться и спросить владельца.
-guard-destructive.py|9dfcc4e53ddc0031229ce7dd2bc57414ea053af8881c4b3c1a84619325148e05|PreToolUse: защита до выполнения — останавливает разрушительные и опасные команды.
-guard-personal-data.py|14cb8882fecc95202ab0c026fd23884bc054c8123db2018daa083de23aebf986|PreToolUse на инструментах 1c-toolkit: данные базы 1С — только с базы без настоящих ПДн (personal-data-masked-from-1c).
-guard-skills.py|847433b5361243abac1954fd7fa5d9d78063d9383cc1553066adea415ebebe09|PreToolUse: файл 1С правится скиллом, а не руками; плюс самозащита настроек и конфигов проверок.
+answer-feedback.py|6bafad62d365ba780cf94f9fa362989583b8b4ccbe6086315f82248e32a8a27f|UserPromptSubmit: доводит до модели, что проверки конца хода отметили в прошлых ответах сессии (stop-guard видит только владелец).
+ask-guard.tsx|f2bd42fca2b481c1d9aa10fb876dbfd0cfdd1a910b309c84a0717e2eac821064|// Мод «спросить вместо запрета»: отказ guard-destructive с пометкой «выполни вручную сам» показывает владельцу окном вариантов,
+change-profile.py|6da4f62a328d6b3c88922f116f683f46e7f6c56a322791dde09878e28de81d06|change-profile.py — профиль правки 1С по ТРЁМ осям, с фиксацией того, что подняло глубину.
+commit-rules.tsx|3900f295f513f6aaa4c3a7ac0ea0fa3fdb6c96003eee01b16e2ba4a70f952207|// Мод «правила коммита»: движок не просит модель добавлять Co-Authored-By в коммит и подпись в PR (docs/process/work-journals-and-commit...
+enrich-code-facts.py|a25820e7c6e76c799c83f07a4427befb60497224c0cd020083df9738658ea6b7|PreToolUse на Grep: по чистому имени подмешать процедуры и функции из индекса кода (code-index), ничего не запрещая.
+failure-streak.py|0b80174c7a0ac1e8304bd2650b42904c801f63006e3eb21734f9ca1f98dc158d|PostToolUseFailure: серия сбоев инструментов — с 3 подряд подсказка сменить подход, с 5 — остановиться и спросить владельца.
+guard-destructive.py|0415a6e0c2d9bfbee5039e905fb13d2c4b81260bf9fb673951ba5fe9591fbf11|PreToolUse: барьер до выполнения — отказывает разрушительным и опасным командам Bash, PowerShell и ssh-mcp.
+guard-personal-data.py|1c916b93ba5cf8c9d184948dea75b836557280192b1973c46ce0a3c861780479|PreToolUse на инструментах 1c-toolkit: данные базы 1С — только с базы с отметкой pd none или masked (personal-data-masked-from-1c).
+guard-skills.py|30b3f382a5e2eb8e5d3222f07ad6dbc3a7c52a504a80256f6065ad258ea5811b|PreToolUse: файл 1С правится скиллом, а не руками; самозащита настроек и файлов доверия; барьер источника скиллов и MCP.
 hooks.json|26b37eb91d192ccd336b7faed0d89e535edc0589115275577aecca2f89abc00e|{
-inbound-filter.py|e4c79bc81fbac05a0556905d6fb9b633ec06f55cccdfb2a87b01d16ba0c562fd|Мод «чистка входящих» (волна 2 п.2.20), половина на Python: результат инструмента до модели — маска ПДн и пометка подложенных инструкций.
-inbound-filter.ts|61c5ca318307b8258bcc6beb548af6be377d6f8df3be31d7a2dcee10756b5ac0|// Мод «чистка входящих» (волна 2 п.2.20): результат инструмента до модели — маска ПДн и пометка подложенных инструкций
-lint-project-docs.py|f83d7f4b241db6c3784457d8de3cdeec0201f8374f668bfa8722606b9aff6502|PostToolUse Write/Edit файла .md: механические части правил о проектных доках — подсказка модели (additionalContext).
-output-digest.ts|7e6ba1b184a073f0bb9a151b8cbd9189b79581e2fd6e5609a1e6db44b196a9b0|// Мод «выжимка длинного вывода» (решение владельца 05.11.2026; по мотивам context-diet, MIT — docs/sources/claude-code-mods-review.md)
+inbound-filter.py|11c4d278fa0803d3f013bca9756fbc71973d87b3210adebea1c7ac853fe7ce69|Мод «чистка входящих», половина на Python: результат инструмента до модели — маска ПДн и пометка подложенных инструкций.
+inbound-filter.ts|3a7bff306eaf5f1a7d37a5c05408dd27049d7a980c2da094daa9b27e5f8637d3|// Мод «чистка входящих»: результат инструмента до модели — маска ПДн и пометка подложенных инструкций
+lint-project-docs.py|c8b54843c7a2f3bef51c0ea8490f1016802b955a3bd42c78ab2408375d2cae76|PostToolUse Write/Edit файла .md: механические части правил о проектных доках — подсказка модели, не блокирует.
+output-digest.ts|8c668a4b3651af75f26648acd69c0eb20e88527f6733523b1a0f68ff38ae352f|// Мод «выжимка длинного вывода»: длинный вывод Bash и PowerShell модель видит выжимкой — начало, конец, ошибки, предупреждения, итог.
 postcompact-note.md|4af2208bea5ea495f4e0c03c68f2a338f376abc920a2b9c0664054df5be18452|⚙ после компакции: отвечай по-русски — сводка сжатия могла быть на английском, язык общения от этого не меняется. перечитай хвост docs-pr...
-project-check.tsx|9d7f4a2e67f94b0f3fdb2cb9caec496ab54f03ea520d032f36bdf7d700e2e16b|// Мод «кнопка проверок»: команда /check запускает в фоне проверку проекта (tools/checks/project-check.py плагина:
-prompt-gate.py|809ec086529d782d960be4eb7ecbc6ddc448f6fb8e200d8724b2c3820ab9f10a|UserPromptSubmit: правила ядра (tools-gate.md) в контекст — целиком один раз на сессию и после сжатия, дальше одна строка.
-repeat-guard.py|fc5fe77acb6af117d49c9f8263a46bbeba36a896ee4e273ba8c70d1e0b051ba1|PreToolUse: отказ на тождественный повтор вызова, который упал 3 раза подряд с теми же данными (часть 13-го контура).
-run-python.ts|e63bd3b4af554200a2157e72ca5b04eac6f6057d4be9c39de8c84322de4f9b51|// Запуск Python из модов — единственный путь: «python» напрямую из мода не запускать (сверяет contour-tests §76)
-scan-inbound.py|e860891382dcd4ae2dda2f334173f25666e9ab9615be3a77eb2270e1f003453a|PostToolUse: признаки инъекции во внешнем контенте — предупредить, ничего не блокируя.
-session-start.py|2bda1cb690dd19314b8ac070566a81b1d8b1965ecdd0a6a6479f7b4d559cca6b|SessionStart (плагин): сказать модели, где лежат правила ядра, и проверить, на месте ли программы инструментов.
-shell-arm.py|887d4e3a7030e8dc1f4e0abdc75d12849dac360a6e6cd85746709a62bbcab92e|!/usr/bin/env python3
+project-check.tsx|8fff056e067d3d92c97f1bbb15e733163c2d3406c7d7ce5e4a68def12330c197|// Мод «кнопка проверок»: /check запускает в фоне tools/checks/project-check.py (модули .bsl, доки, секреты, запреты, программы), вердикт...
+prompt-gate.py|9572027158604b1f413f66daf57935b09556c57cf8b15acd5de3ef4f42582a5c|UserPromptSubmit: правила ядра (tools-gate.md) в контекст — целиком один раз на сессию и после сжатия, дальше одна строка.
+repeat-guard.py|1c6d415e06b660d6ab6318560f1c9b97ae551273ca3ffb440b4abcdf60f984ed|PreToolUse: отказ на тождественный повтор вызова, который упал 3 раза подряд с теми же данными.
+run-python.ts|2f681b4a0bd159506cd056637b62c350f7d20ad05a485477911e9daa88f3a1ed|// Запуск Python из модов — единственный путь: «python» напрямую из мода не запускать (сверяет contour-tests)
+scan-inbound.py|5853732a329f60b198b61a4f140cb161cfedcd88e16b34f7bc6678ca1055f3de|PostToolUse: признаки подложенных инструкций во внешнем контенте — предупредить модель и пользователя, ничего не блокируя.
+session-start.py|816b296836bf2d11a26600706733bef1e9750071697ba2c550204205909c0893|SessionStart (плагин): говорит модели, где лежат правила ядра, и проверяет программы, запреты, посторонние плагины и профиль проекта.
+shell-arm.py|3a114a25c3aef05853b53b838f0ce3cf4ee487dc422c295ace138babf4a72869|!/usr/bin/env python3
 status-band.d.ts|7c317045ff28d1eada54bfbb5b66023eb1d8098a1492c70880d201c0422300a9|// Контракт состояния модов плагина: чистка входящих (inbound-filter.ts) и команда проверки проекта (project-check.tsx)
-status-band.tsx|4812f3b8d5cedb60853e841f2e9a997b63c3fab3a4537f4bfb30eff610b76ccc|// Единственный модуль плагина (hooks.json берёт один): подключает моды-защиты и команду /check, у каждого — свои обработчики.
-stop-guard.py|c74d895a461d189960b884e979558529d4052e2971e66f0f79af449fee6247cf|Stop и SubagentStop: блокирующий гейт для правок 1С и напоминания в конце хода (systemMessage).
-subagent-gate.py|6690a5c715d6d93b32733db408861b75f06544a3427834e27b6c22b7d1c0935b|Гейт помощников: правило «только через инструменты» субагенту и барьер согласия на запуск помощников.
-support-guard.py|ca70f2f4ebcd8fbeba9a039fd5cf9cd3c0a9dea67fb93dc713eabde33a41b018|PreToolUse на Edit/Write/MultiEdit: не дать вручную править объект типовой конфигурации на поддержке поставщика.
+status-band.tsx|07d53a3a28e2dcde7456fea79c6a6ccfa5e4d20aca315640e9b6aaf9c2156686|// Единственный модуль плагина (hooks.json берёт один): подключает моды-защиты и команду /check, у каждого — свои обработчики.
+stop-guard.py|699f1cad1a443d2cd5ec882ae31ee28f003fcf7832af3a850c93932d10976007|Stop и SubagentStop: блокирующий гейт для правки 1С без проверок и напоминания конца хода (systemMessage).
+subagent-gate.py|3cb91ba601e9c7985609782dddb83ab6f06d918fb1468c606b06e114cfd02566|Гейт помощников: правило «только через инструменты» субагенту и барьер согласия на помощников, расписание и другие сессии.
+support-guard.py|2925c38111ae8185d58003ad3898a11c79d959d39f96975f199e4fd61b999e77|PreToolUse на Edit/Write/MultiEdit: не дать вручную править объект типовой конфигурации на поддержке поставщика.
 tools-gate.md|2fbe42eed147b07ee808b994f46ea4699913158562fac8c200b6cdbc2a79750f|⚙ work-through-tools (правило docs/tools/work-through-tools.md): представление и инструменты — по карте docs/tools/task-recipes.md §0. Фа...
-validate-bsl.py|57fd3d16f2ab1c27d89fae4460056abd373acf3c4bf90dca356b6dd9671151d9|PostToolUse: автопроверка модуля 1С (.bsl) сразу после правки.
+validate-bsl.py|2a921f25abea13a854739ff7598f096f81bb40f065128bad4812bc9a43efcb0a|PostToolUse: автопроверка модуля 1С (.bsl) после правки — анализатор, языковой профиль, бюджет комментариев, гигиена, тесты YAXUnit.

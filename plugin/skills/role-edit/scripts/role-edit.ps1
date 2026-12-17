@@ -1,4 +1,4 @@
-﻿# role-edit v1.9 — Edit existing 1C role rights in place
+﻿# role-edit v1.12 — Edit existing 1C role rights in place
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 [CmdletBinding(PositionalBinding=$false)]
 param(
@@ -19,7 +19,15 @@ function ConvertFrom-JsonInput([string]$text, [string]$source, [string]$expected
 		# PS 5.1 на пустой строке отдаёт $null, а не ошибку — навык уходил дальше с $null,
 		# тогда как py-порт падал. Проверяем сами, чтобы порты вели себя одинаково.
 		if ([string]::IsNullOrWhiteSpace($text)) { throw 'input is empty' }
-		$parsed = $text | ConvertFrom-Json
+		# pwsh 7+ сам разворачивает массив верхнего уровня ([x] → x, [] → $null). Ключ -NoEnumerate
+		# появился там же: в 5.1 и pwsh 6 его нет, поэтому спрашиваем командлет, а не версию.
+		$cfj = @{}
+		$cfjKeys = (Get-Command ConvertFrom-Json).Parameters
+		if ($cfjKeys.ContainsKey('NoEnumerate')) { $cfj.NoEnumerate = $true }
+		# pwsh 7.5+ без -DateKind String превращает ISO-строки дат в DateTime, и в XML уходит формат
+		# локали; в 5.1 и pwsh до 7.5 ключа нет (5.1 даты и так не трогает).
+		if ($cfjKeys.ContainsKey('DateKind')) { $cfj.DateKind = 'String' }
+		$parsed = $text | ConvertFrom-Json @cfj
 	} catch {
 		$what = if ($expected) { "$source expects $expected" } else { "Invalid JSON in $source" }
 		if ($Inline) {
@@ -32,7 +40,7 @@ function ConvertFrom-JsonInput([string]$text, [string]$source, [string]$expected
 		[Console]::Error.WriteLine("[ERROR] ${what} ($($_.Exception.Message))")
 		exit 1
 	}
-	Write-Output -NoEnumerate $parsed
+	return ,$parsed
 }
 
 # --- Чтение входного JSON-файла ---
@@ -338,14 +346,28 @@ $script:rightAliases = @{
 	"МобильныйКлиент" = "MobileClient"
 }
 
-# Translate Russian object name to English (e.g. "Справочник.Контрагенты" → "Catalog.Контрагенты")
+# Регистр не важен: русский синоним или каноничное английское имя → каноничное английское.
+# Хэш-таблица PowerShell регистронезависима, поэтому ключ приводить не нужно.
+$script:typeNamesCanon = @{}
+foreach ($k in $script:typeAliases.Keys) { $script:typeNamesCanon[$k] = $script:typeAliases[$k] }
+foreach ($v in $script:typeAliases.Values) { $script:typeNamesCanon[$v] = $v }
+$script:rightNamesCanon = @{}
+foreach ($k in $script:rightAliases.Keys) { $script:rightNamesCanon[$k] = $script:rightAliases[$k] }
+foreach ($v in $script:rightAliases.Values) { $script:rightNamesCanon[$v] = $v }
+
+# Translate Russian type names in an object path (e.g. "Справочник.Контрагенты.Реквизит.ИНН" →
+# "Catalog.Контрагенты.Attribute.ИНН"); name segments stay as-is.
 function Translate-ObjectName {
 	param([string]$name)
+	# Имя чередует тип и имя: Тип.Имя[.Тип.Имя...]. Переводим только позиции типа: иначе объект
+	# или реквизит с именем, совпадающим с русским типом («Документ», «Обработка»), уходит как
+	# Document/DataProcessor — узел не находится или пишется под чужим именем.
 	$parts = $name.Split(".")
 	$result = @()
-	foreach ($p in $parts) {
-		if ($script:typeAliases.ContainsKey($p)) {
-			$result += $script:typeAliases[$p]
+	for ($i = 0; $i -lt $parts.Count; $i++) {
+		$p = $parts[$i]
+		if ($i % 2 -eq 0 -and $script:typeNamesCanon.ContainsKey($p)) {
+			$result += $script:typeNamesCanon[$p]
 		} else {
 			$result += $p
 		}
@@ -356,8 +378,8 @@ function Translate-ObjectName {
 # Translate Russian right name to English (e.g. "Чтение" → "Read")
 function Translate-RightName {
 	param([string]$name)
-	if ($script:rightAliases.ContainsKey($name)) {
-		return $script:rightAliases[$name]
+	if ($script:rightNamesCanon.ContainsKey($name)) {
+		return $script:rightNamesCanon[$name]
 	}
 	return $name
 }

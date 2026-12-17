@@ -1,18 +1,9 @@
-"""Установка программ инструментов ядра (ADR-0003): скачать из официальных релизов, сверить
-контрольную сумму, разложить в постоянную папку плагина. Только стандартная библиотека Python.
+"""Установить программы инструментов ядра: скачать из официальных релизов, сверить сумму, заменить папку целиком.
+Коды: 0 — всё на месте; 1 — что-то не установлено (причина напечатана).
 
-    python install-tools.py                 # установить недостающее в ${CLAUDE_PLUGIN_DATA}/bin
-    python install-tools.py --check         # только показать, что установлено (ничего не скачивает)
-    python install-tools.py --from D:/dist  # взять файлы релизов из папки, а не из интернета
-    python install-tools.py --dest D:/x/bin --only code-index bsl-analyzer
-    python install-tools.py --check-manifest  # только проверить записи манифеста (версия, сумма, адрес)
-
-Повторный запуск ничего не перекачивает. Несовпадение суммы — отказ: файл не устанавливается.
-Подмена атомарная (волна 3 п.3.9): файлы раскладываются во временную папку рядом, сверяются с суммами, и папка
-программы заменяется целиком переименованием; прежняя версия возвращается при сбое. Занятая программа (запущен сервер) —
-отказ без изменений, а не смесь старых и новых файлов.
-Код возврата: 0 — всё на месте; 1 — что-то не установлено (причина напечатана).
+    python install-tools.py [--check | --check-manifest] [--from <папка>] [--dest <bin>] [--only <имя>...]
 """
+
 import argparse
 import contextlib
 import hashlib
@@ -60,8 +51,7 @@ def save_state(dest, state):
 
 
 def check_manifest(tools):
-    """[(имя, причина)] — записи, которым нельзя доверить установку: нет версии, суммы SHA-256 или адрес не ведёт
-    на файл этой версии. Закрытый ассет канала (gh-release) без своей суммы обязан проверяться вложенным sha256.txt."""
+    """Записи без версии, суммы или адреса этой версии [(имя, причина)]; ассет gh-release без суммы — по вложенному sha256.txt."""
     problems, seen = [], set()
     for t in tools:
         name = t.get('name') or '?'
@@ -100,31 +90,76 @@ def verify_files(folder, files):
             raise RuntimeError('файл %s не совпал с суммой %s… — установка отменена' % (name, digest[:12]))
 
 
-def swap_in(staged, final):
-    """Заменить папку программы целиком: staged → final переименованием на том же томе. Прежняя версия отходит в сторону
-    и возвращается при сбое — в final всегда либо старая версия целиком, либо новая целиком."""
+def holders(folder):
+    """Процессы, запущенные из папки программы: ['pid имя'] — их называет отказ «папка занята» (Windows, CIM); иначе []."""
+    if os.name != 'nt':
+        return []
+    ps = (
+        "[Console]::OutputEncoding = [Text.Encoding]::UTF8; $f = [IO.Path]::GetFullPath($env:ONES_HOLD_DIR).TrimEnd('\\') + '\\'; "
+        "Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($f, "
+        "[StringComparison]::OrdinalIgnoreCase) } | ForEach-Object { '{0} {1}' -f $_.ProcessId, $_.Name }"
+    )
+    try:
+        r = subprocess.run(
+            ['powershell', '-NoProfile', '-Command', ps],
+            capture_output=True,
+            timeout=60,
+            env=dict(os.environ, ONES_HOLD_DIR=folder),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [x.strip() for x in r.stdout.decode('utf-8', 'replace').splitlines() if x.strip()]
+
+
+def probe_ok(final, probe):
+    """Проба новой версии командой из манифеста (поле probe: [exe, аргументы…] от папки программы): (успех, причина)."""
+    if not probe:
+        return True, ''
+    try:
+        r = subprocess.run([os.path.join(final, probe[0])] + list(probe[1:]), capture_output=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return False, str(e)
+    return r.returncode == 0, 'код %s' % r.returncode
+
+
+def swap_in(staged, final, probe=None):
+    """Заменить папку программы целиком переименованием; сбой или проба не прошла — вернуть прежнюю версию."""
     old = None
     if os.path.isdir(final):
         old = '%s.old-%s' % (final, uuid.uuid4().hex[:8])
         try:
             os.replace(final, old)
         except OSError as e:
-            raise RuntimeError('папка %s занята (запущен сервер или открыта сессия?) — прежняя версия не тронута: %s'
-                               % (final, e))
+            who = holders(final)
+            raise RuntimeError(
+                'папка %s занята%s — прежняя версия не тронута: %s'
+                % (
+                    final,
+                    ' процессами: %s (остановите их сами; чужие сеансы не трогаем)' % ', '.join(who[:5])
+                    if who
+                    else ' (запущен сервер или открыта сессия?)',
+                    e,
+                )
+            )
     try:
         os.replace(staged, final)
     except OSError:
         if old:
             os.replace(old, final)
         raise
+    ok, why = probe_ok(final, probe)
+    if not ok:
+        os.replace(final, '%s.failed-%s' % (final, uuid.uuid4().hex[:8]))
+        if old:
+            os.replace(old, final)
+        raise RuntimeError('проба новой версии не прошла (%s) — возвращена прежняя версия' % why)
     if old:
         shutil.rmtree(old, ignore_errors=True)
 
 
 @contextlib.contextmanager
 def work_dir(dest):
-    """Рабочая папка установки с обычными правами. tempfile в Windows закрывает папку для всех, кроме владельца, эти права
-    уходят с программой при переносе, а от имени администратора владелец — группа: обычный процесс программу не откроет."""
+    """Рабочая папка с обычными правами: закрытые права папки tempfile в Windows уходят с программой при переносе."""
     tmp = os.path.join(dest, '.install-' + uuid.uuid4().hex[:8])
     os.makedirs(tmp)
     try:
@@ -160,11 +195,13 @@ def is_installed(tool, dest, state):
     rec = state.get(tool['name'])
     if not rec:
         return False
-    if tool['kind'] == 'opm':   # пакет живёт в lib программы-хозяина: на месте ровно эта версия и папка пакета
-        return (rec.get('version') == tool['version'] and rec.get('asset_sha256') == tool['sha256']
-                and os.path.isdir(os.path.join(dest, tool['host'], 'lib', tool.get('package', tool['name']))))
-    # обфускатор (gh-release) следует за последним релизом канала — фиксированной версии/суммы в манифесте нет;
-    # «установлен» = файлы на месте и совпадают с записанными суммами (обновление — явным перезапуском install-tools)
+    if tool['kind'] == 'opm':  # пакет живёт в lib программы-хозяина: на месте ровно эта версия и папка пакета
+        return (
+            rec.get('version') == tool['version']
+            and rec.get('asset_sha256') == tool['sha256']
+            and os.path.isdir(os.path.join(dest, tool['host'], 'lib', tool.get('package', tool['name'])))
+        )
+    # gh-release без версии в манифесте: «установлен» = файлы на месте и совпадают с записанными суммами
     if tool.get('fetch') != 'gh-release':
         if rec.get('version') != tool['version'] or rec.get('asset_sha256') != tool['sha256']:
             return False
@@ -188,20 +225,28 @@ def fetch(tool, source_dir, tmp_dir):
         # приватный ассет канала: качаем из ПОСЛЕДНЕГО релиза под авторизацией gh проекта (той же, что ставила плагин)
         gh = shutil.which('gh')
         if not gh:
-            raise RuntimeError('нужен GitHub CLI (gh) для закрытого ассета %s: установите gh и выполните gh auth login '
-                               '(или возьмите файл из папки: --from)' % tool['asset'])
-        r = subprocess.run([gh, 'release', 'download', '--repo', tool['repo'], '--pattern', tool['asset'],
-                            '--dir', tmp_dir], capture_output=True)
+            raise RuntimeError(
+                'нужен GitHub CLI (gh) для закрытого ассета %s: установите gh и выполните gh auth login '
+                '(или возьмите файл из папки: --from)' % tool['asset']
+            )
+        r = subprocess.run(
+            [gh, 'release', 'download', '--repo', tool['repo'], '--pattern', tool['asset'], '--dir', tmp_dir],
+            capture_output=True,
+        )
         if r.returncode != 0 or not os.path.isfile(target):
-            raise RuntimeError('не удалось скачать %s из релиза %s через gh: %s'
-                               % (tool['asset'], tool['repo'], r.stderr.decode('utf-8', 'replace')[:200]))
+            raise RuntimeError(
+                'не удалось скачать %s из релиза %s через gh: %s'
+                % (tool['asset'], tool['repo'], r.stderr.decode('utf-8', 'replace')[:200])
+            )
         return target
     req = urllib.request.Request(tool['url'], headers={'User-Agent': 'ones-core-install-tools'})
     try:
         with urllib.request.urlopen(req, timeout=120) as resp, open(target, 'wb') as out:
             shutil.copyfileobj(resp, out, 1 << 20)
     except OSError as e:
-        raise RuntimeError('не удалось скачать %s: %s (нет интернета? можно взять файл из папки: --from)' % (tool['url'], e))
+        raise RuntimeError(
+            'не удалось скачать %s: %s (нет интернета? можно взять файл из папки: --from)' % (tool['url'], e)
+        )
     return target
 
 
@@ -209,16 +254,18 @@ def unpack(tool, asset_path, out_dir):
     """Разложить файлы программы в out_dir; вернуть {имя: сумма}."""
     os.makedirs(out_dir, exist_ok=True)
     files = {}
-    if tool['kind'] == 'tree':   # программа целиком (OneScript): все файлы архива с путями, каждый — с суммой
+    if tool['kind'] == 'tree':  # программа целиком (OneScript): все файлы архива с путями, каждый — с суммой
         root = os.path.realpath(out_dir)
         with zipfile.ZipFile(asset_path) as z:
             for n in z.namelist():
                 if n.endswith('/'):
                     continue
-                rel = n[len(tool['strip']):] if tool.get('strip') and n.startswith(tool['strip']) else n
+                rel = n[len(tool['strip']) :] if tool.get('strip') and n.startswith(tool['strip']) else n
                 target = os.path.realpath(os.path.join(out_dir, rel))
                 if not target.startswith(root + os.sep):
-                    raise RuntimeError('в архиве %s путь за пределами папки: %s — установка отменена' % (tool['asset'], n))
+                    raise RuntimeError(
+                        'в архиве %s путь за пределами папки: %s — установка отменена' % (tool['asset'], n)
+                    )
                 os.makedirs(os.path.dirname(target), exist_ok=True)
                 with z.open(n) as src, open(target, 'wb') as dst:
                     shutil.copyfileobj(src, dst, 1 << 20)
@@ -229,7 +276,10 @@ def unpack(tool, asset_path, out_dir):
             members = {os.path.basename(n): n for n in z.namelist() if not n.endswith('/')}
             for want in tool['extract']:
                 if want not in members:
-                    raise RuntimeError('в архиве %s нет файла %s (есть: %s)' % (tool['asset'], want, ', '.join(sorted(members)) or 'пусто'))
+                    raise RuntimeError(
+                        'в архиве %s нет файла %s (есть: %s)'
+                        % (tool['asset'], want, ', '.join(sorted(members)) or 'пусто')
+                    )
                 target = os.path.join(out_dir, want)
                 with z.open(members[want]) as src, open(target, 'wb') as dst:
                     shutil.copyfileobj(src, dst, 1 << 20)
@@ -243,8 +293,7 @@ def unpack(tool, asset_path, out_dir):
 
 
 def unpack_verified(tool, asset_path, out_dir):
-    """Распаковать extract[] из zip и сверить каждый файл с суммой из ВЛОЖЕННОГО sha256.txt (целостность ассета).
-    Подлинность даёт приватный канал + авторизация gh; здесь проверяем, что файлы не бились. Вернуть {имя: сумма}."""
+    """Распаковать extract[] и сверить с вложенным sha256.txt (целостность; подлинность даёт приватный канал)."""
     os.makedirs(out_dir, exist_ok=True)
     with zipfile.ZipFile(asset_path) as z:
         members = {os.path.basename(n): n for n in z.namelist() if not n.endswith('/')}
@@ -258,7 +307,9 @@ def unpack_verified(tool, asset_path, out_dir):
         files = {}
         for want in tool['extract']:
             if want not in members:
-                raise RuntimeError('в ассете %s нет файла %s (есть: %s)' % (tool['asset'], want, ', '.join(sorted(members)) or 'пусто'))
+                raise RuntimeError(
+                    'в ассете %s нет файла %s (есть: %s)' % (tool['asset'], want, ', '.join(sorted(members)) or 'пусто')
+                )
             target = os.path.join(out_dir, want)
             with z.open(members[want]) as src, open(target, 'wb') as dst:
                 shutil.copyfileobj(src, dst, 1 << 20)
@@ -267,19 +318,33 @@ def unpack_verified(tool, asset_path, out_dir):
             if exp is None:
                 raise RuntimeError('в sha256.txt ассета %s нет записи для %s' % (tool['asset'], want))
             if got != exp:
-                raise RuntimeError('контрольная сумма %s не совпала (ожидалась %s…, получена %s…)' % (want, exp[:12], got[:12]))
+                raise RuntimeError(
+                    'контрольная сумма %s не совпала (ожидалась %s…, получена %s…)' % (want, exp[:12], got[:12])
+                )
             files[want] = got
     return files
 
 
 def python_env(tool, staging):
-    """Окружение Python программы в её папке: только готовые сборки из списка с суммами (--require-hashes), код установки
-    пакетов не исполняется. Вернуть {имя: сумма} файла окружения, по которому видно, что оно на месте."""
+    """Окружение Python в папке программы только из готовых сборок с суммами (--require-hashes); вернуть {имя: сумма}."""
     venv = os.path.join(staging, '.venv')
     py = os.path.join(venv, 'Scripts', 'python.exe') if os.name == 'nt' else os.path.join(venv, 'bin', 'python')
-    steps = ([sys.executable, '-m', 'venv', venv],
-             [py, '-m', 'pip', 'install', '--disable-pip-version-check', '--require-hashes', '--no-deps', '--only-binary', ':all:',
-              '-r', os.path.join(HERE, tool['requirements'])])
+    steps = (
+        [sys.executable, '-m', 'venv', venv],
+        [
+            py,
+            '-m',
+            'pip',
+            'install',
+            '--disable-pip-version-check',
+            '--require-hashes',
+            '--no-deps',
+            '--only-binary',
+            ':all:',
+            '-r',
+            os.path.join(HERE, tool['requirements']),
+        ],
+    )
     for cmd in steps:
         r = subprocess.run(cmd, capture_output=True, timeout=900)
         if r.returncode != 0:
@@ -289,14 +354,15 @@ def python_env(tool, staging):
 
 
 def opm_command(tool, dest, package_path):
-    """Команда установки пакета .ospx менеджером opm программы-хозяина (OneScript); opm.bat не берём — он зовёт oscript
-    без пути. Зависимости пакета opm берёт из каталога OneScript по версиям из его метаданных — без сумм (предел цепочки)."""
+    """Команда opm программы-хозяина для пакета .ospx; не opm.bat — он зовёт oscript без пути."""
     home = os.path.join(dest, tool['host'])
     oscript = os.path.join(home, 'bin', 'oscript.exe' if os.name == 'nt' else 'oscript')
     opm = os.path.join(home, 'lib', 'opm', 'src', 'cmd', 'opm.os')
     if not (os.path.isfile(oscript) and os.path.isfile(opm)):
-        raise RuntimeError('нет программы %s с opm в %s — поставьте её первой: --only %s %s'
-                           % (tool['host'], home, tool['host'], tool['name']))
+        raise RuntimeError(
+            'нет программы %s с opm в %s — поставьте её первой: --only %s %s'
+            % (tool['host'], home, tool['host'], tool['name'])
+        )
     return [oscript, opm, 'install', '-f', package_path]
 
 
@@ -318,7 +384,9 @@ def main():
     ap.add_argument('--from', dest='source', help='папка с файлами релизов вместо скачивания')
     ap.add_argument('--only', nargs='+', help='только эти программы (имена из манифеста)')
     ap.add_argument('--check', action='store_true', help='только показать состояние, ничего не ставить')
-    ap.add_argument('--check-manifest', action='store_true', help='только проверить записи манифеста: версия, сумма, адрес')
+    ap.add_argument(
+        '--check-manifest', action='store_true', help='только проверить записи манифеста: версия, сумма, адрес'
+    )
     a = ap.parse_args()
 
     with open(MANIFEST, encoding='utf-8') as f:
@@ -331,7 +399,9 @@ def main():
         return 1 if problems else 0
     bad_records = {n: why for n, why in reversed(problems)}
 
-    dest = a.dest or (os.path.join(os.environ['CLAUDE_PLUGIN_DATA'], 'bin') if os.environ.get('CLAUDE_PLUGIN_DATA') else None)
+    dest = a.dest or (
+        os.path.join(os.environ['CLAUDE_PLUGIN_DATA'], 'bin') if os.environ.get('CLAUDE_PLUGIN_DATA') else None
+    )
     if not dest:
         print('Не задана папка установки: передай --dest или запусти из плагина (там есть CLAUDE_PLUGIN_DATA).')
         return 1
@@ -342,7 +412,7 @@ def main():
             return 1
         tools = [t for t in tools if t['name'] in a.only]
     else:
-        tools = [t for t in tools if not t.get('optional')]   # опциональные (обфускатор) — только по явному --only
+        tools = [t for t in tools if not t.get('optional')]  # опциональные (обфускатор) — только по явному --only
 
     os.makedirs(dest, exist_ok=True)
     state = load_state(dest)
@@ -354,8 +424,10 @@ def main():
             failed += 1
             continue
         if folder_denied(dest, t):
-            print('[FAIL] %-34s нет доступа к папке: верните права от имени администратора: icacls "%s" /reset /T'
-                  % (label, os.path.join(dest, t['name'])))
+            print(
+                '[FAIL] %-34s нет доступа к папке: верните права от имени администратора: icacls "%s" /reset /T'
+                % (label, os.path.join(dest, t['name']))
+            )
             failed += 1
             continue
         if is_installed(t, dest, state):
@@ -373,38 +445,60 @@ def main():
                 if t['kind'] == 'opm':
                     got = sha256_of(asset)
                     if got != t['sha256']:
-                        raise RuntimeError('контрольная сумма не совпала: ожидалась %s…, получена %s… — пакет не установлен' % (t['sha256'][:12], got[:12]))
+                        raise RuntimeError(
+                            'контрольная сумма не совпала: ожидалась %s…, получена %s… — пакет не установлен'
+                            % (t['sha256'][:12], got[:12])
+                        )
                     files = install_opm(t, dest, asset)
-                    state[t['name']] = {'version': t['version'], 'asset': t['asset'], 'asset_sha256': got, 'files': files}
+                    state[t['name']] = {
+                        'version': t['version'],
+                        'asset': t['asset'],
+                        'asset_sha256': got,
+                        'files': files,
+                    }
                     save_state(dest, state)
                     print('[ OK ] %-34s установлен в %s' % (label, t['host']))
                     continue
                 if t.get('verify') == 'inner-sha256':
-                    files = unpack_verified(t, asset, staging)   # целостность — по вложенному sha256.txt
+                    files = unpack_verified(t, asset, staging)  # целостность — по вложенному sha256.txt
                     ver_key = files.get(t['extract'][0], '')
                 else:
                     got = sha256_of(asset)
                     if got != t['sha256']:
-                        raise RuntimeError('контрольная сумма не совпала: ожидалась %s…, получена %s… — файл не установлен' % (t['sha256'][:12], got[:12]))
+                        raise RuntimeError(
+                            'контрольная сумма не совпала: ожидалась %s…, получена %s… — файл не установлен'
+                            % (t['sha256'][:12], got[:12])
+                        )
                     files = unpack(t, asset, staging)
                     ver_key = t['sha256']
                     if t['kind'] not in ('zip', 'tree') and set(files.values()) != {t['sha256']}:
                         raise RuntimeError('копия файла не совпала с проверенным ассетом — установка отменена')
                     if t.get('requirements'):
                         files.update(python_env(t, staging))
-                verify_files(staging, files)                   # сверка разложенного ДО подмены
+                verify_files(staging, files)  # сверка разложенного ДО подмены
                 final = os.path.join(dest, t['name'])
-                swap_in(staging, final)                        # папка целиком: старая версия или новая, не смесь
+                swap_in(staging, final, t.get('probe'))  # папка целиком: старая версия или новая, не смесь
             verify_files(final, files)
             # изменяемая часть программы (lib/ OneScript: opm обновляет её пакеты) сверена при установке, дальше — нет
             files = {n: s for n, s in files.items() if not any(n.startswith(m) for m in t.get('mutable', []))}
-            state[t['name']] = {'version': t.get('version', 'channel'), 'asset': t['asset'], 'asset_sha256': ver_key, 'files': files}
+            state[t['name']] = {
+                'version': t.get('version', 'channel'),
+                'asset': t['asset'],
+                'asset_sha256': ver_key,
+                'files': files,
+            }
             save_state(dest, state)
-            print('[ OK ] %-34s установлена (%s)' % (label, '%d файлов' % len(files) if t['kind'] == 'tree' else ', '.join(files)))
+            print(
+                '[ OK ] %-34s установлена (%s)'
+                % (label, '%d файлов' % len(files) if t['kind'] == 'tree' else ', '.join(files))
+            )
         except (RuntimeError, OSError, zipfile.BadZipFile) as e:
             print('[FAIL] %-34s %s' % (label, e))
             failed += 1
-    print('Итог: %d из %d на месте%s' % (len(tools) - failed, len(tools), '' if not failed else ' — см. строки FAIL/НЕТ выше'))
+    print(
+        'Итог: %d из %d на месте%s'
+        % (len(tools) - failed, len(tools), '' if not failed else ' — см. строки FAIL/НЕТ выше')
+    )
     return 1 if failed else 0
 
 

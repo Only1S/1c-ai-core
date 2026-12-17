@@ -42,6 +42,9 @@ For concurrency, cancellation, readiness, cleanup, defensive copies, validation,
 
 Use repository-native search, compiler and linter output, dependency metadata, and history as discovery instruments. Treat their findings as leads until runtime consumers and contracts have been examined.
 
+1C configurations (ones-core patch): extensions (CFE) call export methods of the main configuration, and neither the `v8cs:redundant-export-method` diagnostic nor `code-index` sees those calls. Before treating an export method as unreachable, search its name in every extension project; a wrong cut fails only at runtime with "object method not found".
+Half of the 1C call edges are strings (ones-core patch, lesson of an instance): `ОбщийМодуль("Имя").Метод()`, `ОписаниеОповещения("Имя")`, `ВыполнитьФункцию("Модуль.Метод")`, three-segment names, handlers in form files. Start from entry points (whole form modules, platform handlers, extensions), treat any string literal with the method name as a call, count and delete with one script repeated to a fixed point, then search for dangling calls (string ones too) and compare EDT issue counts before and after.
+
 ## Build a proof record
 
 For every in-scope lead that reaches consumer-map evidence or could retire a meaningful contract, record:

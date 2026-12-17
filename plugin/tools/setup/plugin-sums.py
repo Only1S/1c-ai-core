@@ -14,6 +14,7 @@ verify — в проекте: сверить установленный плаг
 негодный список: строка не по формату или ни одного сверенного файла (неудачное скачивание не считается подтверждением).
 Только стандартная библиотека Python.
 """
+
 import hashlib
 import os
 import re
@@ -53,7 +54,7 @@ def collect_zip(path, prefix=''):
             name = info.filename
             if name.endswith('/') or not name.startswith(prefix):
                 continue
-            rel = name[len(prefix):]
+            rel = name[len(prefix) :]
             if any(p in SKIP_DIRS for p in rel.split('/')[:-1]) or rel.endswith('.pyc'):
                 continue
             out.append((rel, hashlib.sha256(z.read(info)).hexdigest()))
@@ -89,7 +90,7 @@ def verify(root, want):
     for rel, digest in sorted(want.items()):
         full = os.path.join(root, *rel.split('/'))
         if '/' not in rel and not os.path.isfile(full) and rel.endswith('.zip'):
-            continue    # ассет выпуска (obfuscator.zip): в папку плагина не ставится
+            continue  # ассет выпуска (obfuscator.zip): в папку плагина не ставится
         checked += 1
         if not os.path.isfile(full):
             problems.append((rel, 'нет файла'))
@@ -135,12 +136,17 @@ def main(argv):
         print('список сумм не читается: %s — %s (скачайте SHA256SUMS.txt заново со страницы Release)' % (sums_file, e))
         return 2
     if bad:
-        print('список сумм испорчен: %s — строк не по формату %d, первая: %s (скачайте SHA256SUMS.txt заново со страницы Release)'
-              % (sums_file, len(bad), bad[0][:80]))
+        print(
+            'список сумм испорчен: %s — строк не по формату %d, первая: %s (скачайте SHA256SUMS.txt заново со страницы Release)'
+            % (sums_file, len(bad), bad[0][:80])
+        )
         return 2
     checked, problems, extra = verify(root, want)
     if not checked:
-        print('в списке %s нет ни одного файла плагина — сверять нечего (скачайте SHA256SUMS.txt заново со страницы Release)' % sums_file)
+        print(
+            'в списке %s нет ни одного файла плагина — сверять нечего (скачайте SHA256SUMS.txt заново со страницы Release)'
+            % sums_file
+        )
         return 2
     for rel, why in problems:
         print('[FAIL] %s — %s' % (rel, why))

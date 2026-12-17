@@ -1,4 +1,4 @@
-﻿# form-decompile v0.155 — Decompile 1C managed Form.xml to JSON DSL (draft)
+﻿# form-decompile v0.160 — Decompile 1C managed Form.xml to JSON DSL (draft)
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 # ВНИМАНИЕ: раундтрип не гарантируется. Навык исключён из авто-использования моделью.
 [CmdletBinding(PositionalBinding=$false)]
@@ -1061,16 +1061,18 @@ function Add-TitleLocation {
 	elseif ($tl -ne $smartDefault) { $obj['titleLocation'] = $tl.ToLower() }
 }
 
-# Разобрать <Events> элемента → упорядоченная мапа { ИмяСобытия: ИмяОбработчика }
-# в порядке документа. Имена обработчиков всегда явные (как у событий формы) —
-# единый, консистентный с form-level формат. Legacy on/handlers больше не эмитим.
+# Разобрать <Events> формы или элемента → упорядоченная мапа { ИмяСобытия: ИмяОбработчика }
+# в порядке документа. Имена обработчиков всегда явные. Привязка с видом вызова (расширение) —
+# { handler, callType }; несколько привязок одного события (Before и After) — массив таких объектов.
 function Get-Events {
 	param($node, [string]$elName)
 	$ev = $node.SelectSingleNode("lf:Events", $ns)
 	if (-not $ev) { return $null }
 	$events = [ordered]@{}
 	foreach ($e in @($ev.SelectNodes("lf:Event", $ns))) {
-		$events[$e.GetAttribute("name")] = $e.InnerText
+		$n = $e.GetAttribute("name"); $ct = $e.GetAttribute("callType")
+		$v = if ($ct) { [ordered]@{ handler = $e.InnerText; callType = $ct } } else { $e.InnerText }
+		if ($events.Contains($n)) { $events[$n] = @(@($events[$n]) + , $v) } else { $events[$n] = $v }
 	}
 	if ($events.Count -eq 0) { return $null }
 	return $events
@@ -1302,9 +1304,10 @@ function Decompile-Type {
 				$len = $typeNode.SelectSingleNode("v8:StringQualifiers/v8:Length", $ns)
 				$al = $typeNode.SelectSingleNode("v8:StringQualifiers/v8:AllowedLength", $ns)
 				$fixed = ($al -and $al.InnerText -eq 'Fixed')   # Variable = дефолт (опускаем); Fixed — явно
-				if ($len -and [int]$len.InnerText -gt 0) {
-					$short = if ($fixed) { "string($($len.InnerText),fixed)" } else { "string($($len.InnerText))" }
-				} else { $short = "string" }   # Length=0 → всегда Variable (корпус)
+				$ll = if ($len) { $len.InnerText } else { '0' }
+				if ($fixed -and [int]$ll -gt 0) { $short = "string($ll,fixed)" }   # Fixed при длине 0 платформа не хранит
+				elseif ([int]$ll -gt 0) { $short = "string($ll)" }
+				else { $short = "string" }   # голая строка у form-compile — неограниченная
 				break
 			}
 			'^xs:decimal$' {
@@ -1313,7 +1316,9 @@ function Decompile-Type {
 				$sgn = $typeNode.SelectSingleNode("v8:NumberQualifiers/v8:AllowedSign", $ns)
 				$dd = if ($d) { $d.InnerText } else { '0' }
 				$ff = if ($f) { $f.InnerText } else { '0' }
-				if ($sgn -and $sgn.InnerText -eq 'Nonnegative') { $short = "decimal($dd,$ff,nonneg)" } else { $short = "decimal($dd,$ff)" }
+				if ($sgn -and $sgn.InnerText -eq 'Nonnegative') { $short = "decimal($dd,$ff,nonneg)" }
+				elseif ($dd -eq '10' -and $ff -eq '0') { $short = "decimal" }   # голое число у form-compile — 10,0
+				else { $short = "decimal($dd,$ff)" }
 				break
 			}
 			'^xs:boolean$' { $short = "boolean"; break }
@@ -1925,7 +1930,12 @@ function Decompile-Element {
 			Add-CommonProps $obj $node $name
 			$rep = Get-Child $node 'Representation'
 			if ($rep) { $repmap=@{'None'='none';'NormalSeparation'='normal';'WeakSeparation'='weak';'StrongSeparation'='strong'}; if ($repmap.ContainsKey($rep)) { $obj['representation']=$repmap[$rep] } else { $obj['representation']=$rep } }
-			$st = Get-Child $node 'ShowTitle'; if ($null -ne $st) { $obj['showTitle'] = ($st -eq 'true') }  # факт. значение (явный true тоже)
+			# Зеркало компилятора. Обычная группа без showTitle: с заголовком (title/titleDataPath) — показан, без — скрыт; ключ
+			# пишется, только когда факт расходится с этим умолчанием. Сворачиваемая/всплывающая — факт. значение.
+			$st = Get-Child $node 'ShowTitle'
+			if (@('Collapsible','PopUp') -contains $behavior) { if ($null -ne $st) { $obj['showTitle'] = ($st -eq 'true') } }
+			elseif ($obj['title'] -or (Get-Child $node 'TitleDataPath')) { if ($st -eq 'false') { $obj['showTitle'] = $false } }
+			elseif ($st -ne 'false') { $obj['showTitle'] = $true }
 			$cru = Get-Child $node 'CurrentRowUse'; if ($cru) { $obj['currentRowUse'] = $cru }   # использование текущей строки группы
 			$crt = $node.SelectSingleNode("lf:CollapsedRepresentationTitle", $ns); if ($crt) { $ct = Get-LangText $crt; if ($null -ne $ct -and $ct -ne '') { $obj['collapsedTitle'] = $ct } }
 			if ((Get-Child $node 'United') -eq 'false') { $obj['united'] = $false }
@@ -2613,13 +2623,7 @@ if ($csForm) {
 
 # events (form-level)
 $evForm = Get-Events $root $null
-if ($evForm) {
-	# form-level: компилятор хранит как {Event: handler} напрямую
-	$evMap = [ordered]@{}
-	$evNode = $root.SelectSingleNode("lf:Events", $ns)
-	foreach ($e in @($evNode.SelectNodes("lf:Event", $ns))) { $evMap[$e.GetAttribute("name")] = $e.InnerText }
-	if ($evMap.Count -gt 0) { $dsl['events'] = $evMap }
-}
+if ($evForm) { $dsl['events'] = $evForm }
 
 # Зеркало компилятор-эвристики B3 (Compute-MainAcbAutofill): наличие cmdBar-элемента где-либо
 # в дереве → форменный AutoCommandBar autofill=false. Нужно, чтобы предсказать вывод и выразить

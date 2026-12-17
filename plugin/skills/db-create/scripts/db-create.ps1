@@ -1,4 +1,4 @@
-﻿# db-create v1.21 — Create 1C information base
+﻿# db-create v1.28 — Create 1C information base
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 # NB: *nix-раскладку платформы (/opt/1cv8/<ver>/1cv8, без .exe) знает только .py-порт — PS на *nix не исполняется.
 <#
@@ -25,10 +25,10 @@
     Путь к файлу шаблона (.cf или .dt)
 
 .PARAMETER AddToList
-    Добавить в список баз 1С
+    Добавить в список баз 1С (только 1cv8)
 
 .PARAMETER ListName
-    Имя базы в списке
+    Имя базы в списке (только 1cv8; подразумевает -AddToList)
 
 .PARAMETER AdditionalV8Arguments
     Дополнительные аргументы запуска 1cv8.exe (например /UseHwLicenses+)
@@ -109,8 +109,8 @@ $script:IbcmdOwnedKeys = @(
     '--import', '--export', '--apply', '--force', '--create-database',
     '--user', '--password'
 )
-$script:V8SecretKeys = @('/P', '/UC', '/WSP', '/AWSP')
-$script:IbcmdSecretKeys = @('--password', '--token', '--db-pwd')
+$script:V8SecretKeys = @('/P', '/UC', '/WSP', '/AWSP', '/N')
+$script:IbcmdSecretKeys = @('--password', '--token', '--db-pwd', '--user')
 
 function Test-ArgKeyMatch {
     # A token matches a key when it equals the key, or starts with it and the next
@@ -141,6 +141,26 @@ function Get-ProjectExtraArgs {
         $dir = $parent
     }
     return @()
+}
+
+function ConvertTo-QuotedIfNeeded {
+    # Extra arguments come from the caller unquoted; the 1cv8 command line is joined
+    # verbatim, so a token with a space needs quotes of its own. Без кавычек платформа молча
+    # режет значение по пробелу (замер 2026-11-10: «/Out C:\a b\x.txt» пишет лог в «C:\a»).
+    param([string]$Token)
+    if ($Token -and ($Token.Contains(' ') -or $Token.Contains("`t")) -and -not $Token.Contains('"')) {
+        return '"' + $Token + '"'
+    }
+    return $Token
+}
+
+function ConvertTo-QuotedText {
+    # Free text (user, password, comment, label, list name) framed in quotes for the 1cv8
+    # command line. 1C reads a doubled quote inside the value as one; a lone quote ends the
+    # value, and the rest is dropped silently (замер 2026-11-14: «-comment» хранилища
+    # сохраняется до кавычки, exit 0). «\"» 1C не понимает.
+    param([string]$Value)
+    return '"' + $Value.Replace('"', '""') + '"'
 }
 
 function Assert-ExtraArgs {
@@ -671,12 +691,15 @@ New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 try {
     if ($engine -eq "ibcmd") {
         # --- ibcmd branch (file infobase only) ---
+        if ($AddToList -or $ListName) {
+            Write-Host "[WARN] -AddToList/-ListName are not supported by ibcmd — the base will not be added to the 1C base list." -ForegroundColor Yellow
+        }
         $arguments = @("infobase", "create", "--db-path=$InfoBasePath", "--create-database")
         if ($UseTemplate) {
             if ([System.IO.Path]::GetExtension($UseTemplate) -ieq ".dt") {
                 $arguments += "--restore=$UseTemplate"
             } else {
-                $arguments += "--load=$UseTemplate", "--apply"
+                $arguments += "--load=$UseTemplate", "--apply", "--force"
             }
         }
         $arguments += "--data=$tempDir"
@@ -716,9 +739,9 @@ try {
     }
 
     # --- Add to list ---
-    if ($AddToList) {
+    if ($AddToList -or $ListName) {
         if ($ListName) {
-            $arguments += "/AddToList", "`"$ListName`""
+            $arguments += "/AddToList", (ConvertTo-QuotedText $ListName)
         } else {
             $arguments += "/AddToList"
         }
@@ -728,7 +751,7 @@ try {
     $outFile = Join-Path $tempDir "create_log.txt"
     $arguments += "/Out", "`"$outFile`""
     $arguments += "/DisableStartupDialogs"
-    $arguments += $extraArgs
+    $arguments += @($extraArgs | ForEach-Object { ConvertTo-QuotedIfNeeded $_ })
 
     # --- Execute ---
     Write-Host "Running: 1cv8.exe $((Format-ArgsForDisplay $arguments $engine) -join ' ')"

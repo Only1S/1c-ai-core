@@ -23,6 +23,8 @@ README «Расчёт глубины» + tools/profile.mjs); таблицы ме
 
 Читает: `git status --porcelain -z --untracked-files=all` и `git diff HEAD -M -- <файл>` в корне мастера
 (новые файлы — целиком, переименованные — только правка), либо файлы из --files. Ничего не пишет.
+Маркеры архетипов ищутся и в СНЯТЫХ строках (метка «(снято)»); файлы метаданных, форм и прав (.xml/.mdo/.form/.rights,
+кроме ConfigDumpInfo.xml) учитываются по пути — архетипы «права и RLS», «форма (XML)», «структура метаданных» (06.12.2026).
 Коды выхода: 0 — профиль посчитан (или правок .bsl нет); 1 — был [FAIL] и задан --strict.
 """
 import argparse
@@ -43,14 +45,24 @@ ARCHETYPES = [
     ('движения регистра',  2, 1, r'НаборЗаписей|Движения\.|РегистрыНакопления\.|РегистрыСведений\.', None, False),
     ('обработчик объекта', 2, 1, r'ОбработкаПроведения|ПередЗаписью|ПриЗаписи|ОбработкаЗаполнения|ОбработкаПроверкиЗаполнения', None, False),
     ('интеграция и HTTP',  2, 2, r'HTTPСоединение|HTTPЗапрос|WSПрокси|WSСсылки|ОтправитьSMS|Новый HTTP', None, False),
-    ('права и RLS',        1, 2, r'ОграничениеДоступа|RLS|Роли\.|ПравоДоступа', r'[\\/]Roles[\\/]', False),
+    ('права и RLS',        1, 2, r'ОграничениеДоступа|RLS|Роли\.|ПравоДоступа', r'(?:^|[\\/])Roles[\\/]', False),
     ('CFE-перехват',       2, 2, r'&Вместо|&После|&Перед|&ИзменениеИКонтроль', None, False),
     ('фон и регламент',    2, 1, r'РегламентноеЗадание|ФоновоеЗадание|ДлительныеОперации|ВыполнитьВФоне', None, False),
     ('клиент-сервер',      1, 1, r'&НаКлиенте|&НаСервере|&НаСервереБезКонтекста|&НаКлиентеНаСервере', None, False),
-    ('модуль формы',       1, 1, r'ПриОткрытии|ПриСозданииНаСервере|ОбработкаВыбора', r'[\\/]Forms[\\/]', False),
+    ('модуль формы',       1, 1, r'ПриОткрытии|ПриСозданииНаСервере|ОбработкаВыбора', r'(?:^|[\\/])Forms[\\/]', False),
     ('асинхронный клиент', 2, 1, r'ОписаниеОповещения|НачатьПомещениеФайла|Асинх |Ждать ', None, False),
-    ('новый общий модуль', 1, 2, None, r'[\\/]CommonModules[\\/]', True),
+    ('новый общий модуль', 1, 2, None, r'(?:^|[\\/])CommonModules[\\/]', True),
+    # 06.12.2026 (разбор репозиториев, пакет 6, по мотивам maERP — пересказ): опасные вызовы и правки вне .bsl
+    ('привилегированный режим', 2, 1, r'УстановитьПривилегированныйРежим|ПривилегированныйРежим\s*\(', None, False),
+    ('исполнение кода',    2, 2, r'(?<![A-Za-zА-Яа-яЁё_0-9.])(?:Выполнить|Вычислить)\s*\(|КомандаСистемы\s*\(|ЗапуститьПриложение\s*\(', None, False),
+    ('форма (XML)',        1, 1, None, r'(?:[\\/]Form\.xml|\.form)$', False),
+    ('структура метаданных', 1, 2, None, r'(?:^|[\\/])(?:Catalogs|Documents|Enums|InformationRegisters|AccumulationRegisters|'
+     r'AccountingRegisters|CalculationRegisters|ChartsOfAccounts|ChartsOfCharacteristicTypes|ChartsOfCalculationTypes|'
+     r'ExchangePlans|DataProcessors|Reports|Constants|BusinessProcesses|Tasks|DefinedTypes)[\\/](?:[^\\/]+[\\/])?[^\\/]+\.(?:xml|mdo)$',
+     False),
 ]
+# Файлы вне .bsl, которые считаются правкой (в режиме git): метаданные, формы, права. ConfigDumpInfo.xml — служебный.
+CONFIG_FILE = re.compile(r'\.(?:xml|mdo|form|rights)$', re.I)
 
 IM = re.I | re.M
 COMMENT_OR_BLANK = re.compile(r'^\s*(//.*)?$')
@@ -104,10 +116,14 @@ def collect_git(g, root, strict, removed=None):
         # у переименования и копии в -z за новым путём идёт старый (замер 30.10.2026: «старый -> новый» шёл одним путём,
         # дифф был пуст, и правка получала класс «низкий»)
         old = next(entries, '') if re.search(r'[RC]', flag) else ''
+        is_new = re.search(r'\?|A', flag, re.I) is not None
         if not re.search(r'\.bsl$', rel, re.I):
+            # метаданные, формы и права — правка по пути (текст XML маркерами не разбирается): иначе маркер пути
+            # «права и RLS» в режиме git был мёртв — у ролей нет .bsl (разбор 06.12.2026)
+            if CONFIG_FILE.search(rel) and os.path.basename(rel).lower() != 'configdumpinfo.xml':
+                items.append((rel, [], is_new))
             continue
         full = os.path.join(root, rel)
-        is_new = re.search(r'\?|A', flag, re.I) is not None
         added = []
         if is_new:
             if os.path.exists(full):
@@ -163,7 +179,7 @@ def main():
         items = collect_git(g, root, args.strict, removed)
 
     if not items:
-        g.info('правок .bsl не найдено: профиль не считается (это не ошибка — сравнивать нечего)')
+        g.info('правок .bsl, метаданных, форм и прав не найдено: профиль не считается (это не ошибка — сравнивать нечего)')
         g.summary()
         g.exit(False)
 
@@ -171,10 +187,12 @@ def main():
     added_count = len(all_added)
     file_count = len(items)
     text = '\n'.join(all_added)
+    # снятые строки тоже несут риск: убранная транзакция или блокировка поднимает глубину не меньше добавленной
+    removed_text = '\n'.join(removed)
 
     # --- ось 1: объём ---
     new_export = re.search(r'^\s*(Процедура|Функция)\b.*\bЭкспорт\b', text, IM) is not None
-    new_module = any(is_new and re.search(r'[\\/]CommonModules[\\/]', p, re.I) for p, _, is_new in items)
+    new_module = any(is_new and re.search(r'(?:^|[\\/])CommonModules[\\/]', p, re.I) for p, _, is_new in items)
     methods_touched = sum(1 for _ in re.finditer(r'^\s*(Процедура|Функция)\s+[A-Za-zА-Яа-яЁё_]', text, IM))
     only_comments = cosmetic(all_added, removed)   # добавлены и сняты только комментарии и пустые строки
 
@@ -193,11 +211,12 @@ def main():
     arch_driver = ''
     for label, a_code, a_arch, a_text, a_path, new_only in ARCHETYPES:
         hit = bool(a_text) and re.search('(?i)' + a_text, text) is not None
+        gone = bool(a_text) and not hit and re.search('(?i)' + a_text, removed_text) is not None
         if a_path and any(re.search(a_path, p, re.I) and (not new_only or is_new) for p, _, is_new in items):
             hit = True
-        if not hit:
+        if not hit and not gone:
             continue
-        labels.append(label)
+        labels.append(label + (' (снято)' if gone and not hit else ''))
         if a_code > min_code:
             min_code = a_code
             arch_driver = label

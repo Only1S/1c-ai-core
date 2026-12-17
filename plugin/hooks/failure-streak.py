@@ -1,17 +1,8 @@
-"""PostToolUseFailure: стоп при повторных сбоях инструментов — 3 подряд подсказка сменить подход, 5 — остановиться и спросить владельца.
+"""PostToolUseFailure: серия сбоев инструментов — с 3 подряд подсказка сменить подход, с 5 — остановиться и спросить владельца.
 
-По мотивам circuit-breaker Citadel (MIT, пересказ; docs/sources/citadel-review.md). Сбои считаются по хвосту журнала
-сессии: подряд идущие ответы инструментов с is_error после последнего успешного ответа или последнего запроса владельца.
-Отказ барьера (PreToolUse, код 2) события PostToolUseFailure не порождает, но в журнале записан ответом с ошибкой —
-поэтому входит в серию, когда следом идёт настоящий сбой (зонд 05.11.2026).
-Прерывание владельцем (is_interrupt) не считается. Хук ничего не блокирует. Его собственный сбой (с 20.11.2026, контракт
-деградации) — выход 0 с пометкой DEGRADED в systemMessage и строкой kind='DEGRADED' в logs/answer-check.jsonl; журнала
-сессии нет — считать нечего, тихий выход 0.
-Вывод — байты UTF-8: печать кириллицы через print на Windows приходила модели битой (зонд 05.11.2026).
-С 05.11.2026 (решение владельца, по мотивам agent-usage-guard, MIT): сколько последних сбоев — один и тот же вызов
-(подпись: инструмент и вход без description/timeout/run_in_background), пишется в logs/failure-streak.json проекта;
-по нему барьер repeat-guard.py отказывает в тождественном повторе после 3 одинаковых сбоев подряд.
+Счёт — по хвосту журнала сессии; число одинаковых сбоев подряд пишет в logs/failure-streak.json для барьера repeat-guard.py.
 """
+
 import hashlib
 import json
 import os
@@ -26,7 +17,7 @@ SHOW = 3
 STATE = os.path.join('logs', 'failure-streak.json')
 SESSIONS_MAX = 32
 SKIP_KEYS = {'description', 'timeout', 'run_in_background'}
-REPLACE_TRIES = 20         # подмена файла счёта: до ~1 с, пока repeat-guard держит его открытым
+REPLACE_TRIES = 20  # подмена файла счёта: до ~1 с, пока repeat-guard держит его открытым
 
 
 def signature(tool, ti):
@@ -43,7 +34,7 @@ def calls(records):
     for rec in records:
         if rec.get('type') != 'assistant':
             continue
-        for b in ((rec.get('message') or {}).get('content') or []):
+        for b in (rec.get('message') or {}).get('content') or []:
             if isinstance(b, dict) and b.get('type') == 'tool_use':
                 out[str(b.get('id') or '')] = (str(b.get('name') or ''), b.get('input'))
     return out
@@ -107,15 +98,25 @@ def save_state(path, sid, entry):
 
 
 def degraded(e, sid=''):
-    """Контракт деградации проверки после факта: сбой называется строкой kind='DEGRADED' в logs/answer-check.jsonl и текстом
-    для systemMessage, а не молчанием, неотличимым от «сбоев нет»."""
+    """Свой сбой — строкой kind='DEGRADED' в logs/answer-check.jsonl и текстом systemMessage, а не молчанием «сбоев нет»."""
     root = os.environ.get('CLAUDE_PROJECT_DIR')
     if root:
         try:
             os.makedirs(os.path.join(root, 'logs'), exist_ok=True)
             with open(os.path.join(root, 'logs', 'answer-check.jsonl'), 'a', encoding='utf-8', newline='\n') as f:
-                f.write(json.dumps({'ts': int(time.time()), 'sid': sid or 'nosession', 'kind': 'DEGRADED', 'hook': 'failure-streak',
-                                    'sample': str(e)[:200]}, ensure_ascii=False) + '\n')
+                f.write(
+                    json.dumps(
+                        {
+                            'ts': int(time.time()),
+                            'sid': sid or 'nosession',
+                            'kind': 'DEGRADED',
+                            'hook': 'failure-streak',
+                            'sample': str(e)[:200],
+                        },
+                        ensure_ascii=False,
+                    )
+                    + '\n'
+                )
         except OSError:
             pass
     return 'failure-streak: DEGRADED — внутренняя ошибка, серия сбоев не посчитана: %s' % e
@@ -170,6 +171,7 @@ def streak(records):
                 run = []
             continue
         for b in results:
+            # отказ барьера PostToolUseFailure не порождает, но в журнале он is_error — входит в серию
             if b.get('is_error'):
                 run.append((str(b.get('tool_use_id') or ''), text_of(b.get('content'))))
             else:
@@ -191,11 +193,15 @@ def message(run):
         return ''
     last = '; '.join('«%s»' % t for _, t in run[-SHOW:])
     if n < STOP_AT:
-        return ('⚙ stop-on-failures: %s инструментов подряд. Последние: %s. Не повторяй тот же вызов: прочитай текст ошибки, '
-                'проверь допущение (путь, ключ, право, состояние), смени подход или инструмент. Отказ барьера не обходить — '
-                'выполнить его указание.' % (plural(n), last))
-    return ('⚙ stop-on-failures: %s инструментов подряд. Остановись: новых попыток не делай. Опиши владельцу, что пробовал '
-            'и на чём падает (последние: %s), и спроси окном вариантов, как быть.' % (plural(n), last))
+        return (
+            '⚙ stop-on-failures: %s инструментов подряд. Последние: %s. Не повторяй тот же вызов: прочитай текст ошибки, '
+            'проверь допущение (путь, ключ, право, состояние), смени подход или инструмент. Отказ барьера не обходить — '
+            'выполнить его указание.' % (plural(n), last)
+        )
+    return (
+        '⚙ stop-on-failures: %s инструментов подряд. Остановись: новых попыток не делай. Опиши владельцу, что пробовал '
+        'и на чём падает (последние: %s), и спроси окном вариантов, как быть.' % (plural(n), last)
+    )
 
 
 def main():
@@ -215,11 +221,19 @@ def main():
     if sid:
         sig = signature(data.get('tool_name'), data.get('tool_input'))
         try:
-            save_state(state_path(data), sid, {'sig': sig, 'count': same_tail(run, records, sig, current),
-                                               'tool': str(data.get('tool_name') or ''), 'ts': int(time.time())})
-        except OSError as e:   # подсказку о серии всё равно отдать: сбой записи гасит только барьер повтора
+            save_state(
+                state_path(data),
+                sid,
+                {
+                    'sig': sig,
+                    'count': same_tail(run, records, sig, current),
+                    'tool': str(data.get('tool_name') or ''),
+                    'ts': int(time.time()),
+                },
+            )
+        except OSError as e:  # подсказку о серии всё равно отдать: сбой записи гасит только барьер повтора
             out['systemMessage'] = degraded(e, sid)
-    if out:
+    if out:  # байты UTF-8: кириллица через print на Windows доходит до модели битой
         sys.stdout.buffer.write((json.dumps(out, ensure_ascii=False) + '\n').encode('utf-8'))
 
 

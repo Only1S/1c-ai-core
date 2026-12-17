@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# epf-validate v1.11 — Validate 1C external data processor / report structure
+# epf-validate v1.14 — Validate 1C external data processor / report structure
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 # Works for both EPF (ExternalDataProcessor) and ERF (ExternalReport) — auto-detects
 
@@ -91,6 +91,85 @@ def root_version(xml_path):
     return None
 
 
+# Чужой файл → подсказка правильного валидатора. Общий эталон (семья foreign_validator_hint);
+# тело копируется во все *-validate без изменений. Возвращает None, если корень не распознан
+# или неоднозначен (Configuration без маркеров или с обоими наборами).
+def foreign_validator_hint(root, path=None):
+    """Возвращает подсказку валидатора для чужого корня или None."""
+    if root is None or not isinstance(root.tag, str):
+        return None
+    md_ns = "http://v8.1c.ru/8.3/MDClasses"
+    mx_ns = "http://v8.1c.ru/8.2/data/spreadsheet"
+    mx_doc_ns = "http://v8.1c.ru/spreadsheet/document"
+    type_hints = {
+        "externaldataprocessor": ("an external data processor", "epf-validate"),
+        "externalreport": ("an external report", "erf-validate"),
+        "subsystem": ("a subsystem", "subsystem-validate"),
+        "xdtopackage": ("an XDTO package", "xdto-validate"),
+    }
+    root_hints = {
+        "form": ("a managed form", "form-validate"),
+        "rights": ("a role", "role-validate"),
+        "commandinterface": ("a command interface", "interface-validate"),
+        "datacompositionschema": ("a data composition schema", "skd-validate"),
+    }
+    q = etree.QName(root.tag)
+    root_name = q.localname
+    root_ns = q.namespace or ""
+    family = None
+    skill = None
+    if root_name.lower() == "metadataobject" and root_ns == md_ns:
+        type_nodes = []
+        for c in root:
+            if isinstance(c.tag, str) and (etree.QName(c.tag).namespace or "") == md_ns:
+                type_nodes.append(c)
+        if len(type_nodes) != 1:
+            return None
+        tn = etree.QName(type_nodes[0].tag).localname.lower()
+        if tn == "configuration":
+            props = None
+            for c in type_nodes[0]:
+                if isinstance(c.tag, str) and etree.QName(c.tag).localname == "Properties" and (etree.QName(c.tag).namespace or "") == md_ns:
+                    props = c
+                    break
+            has_ext = False
+            has_base = False
+            if props is not None:
+                for p in props:
+                    if not isinstance(p.tag, str):
+                        continue
+                    ln = etree.QName(p.tag).localname
+                    if ln in ("ObjectBelonging", "ConfigurationExtensionPurpose"):
+                        has_ext = True
+                    if ln in ("CompatibilityMode", "DataLockControlMode", "ObjectAutonumerationMode"):
+                        has_base = True
+            if has_ext and not has_base:
+                family = "a configuration extension root"
+                skill = "cfe-validate"
+            elif has_base and not has_ext:
+                family = "a configuration root"
+                skill = "cf-validate"
+            else:
+                return None
+        elif tn in type_hints:
+            family, skill = type_hints[tn]
+        else:
+            family, skill = "a metadata object", "meta-validate"
+    elif (root_name == "document" and root_ns == mx_ns) or (root_name == "SpreadsheetDocument" and root_ns == mx_doc_ns):
+        family, skill = "a spreadsheet document", "mxl-validate"
+    elif root_name.lower() in root_hints:
+        family, skill = root_hints[root_name.lower()]
+    else:
+        return None
+    invoke = f'use /{skill} "{path}"' if path else f'use /{skill}'
+    return {
+        "family": family,
+        "skill": skill,
+        "error": f"1. Wrong validator: this is {family} — {invoke}",
+        "warning": f"1. Wrong validator: this is {family} — {invoke}; only the basic structure was checked here",
+    }
+
+
 def localname(el):
     return etree.QName(el.tag).localname
 
@@ -179,6 +258,8 @@ def main():
             result = f"=== Validation OK: {short_type}.{obj_name} ({checks} checks) ==="
         else:
             out_line("")
+            if stopped and errors >= max_errors:
+                out_line(f"Stopped after {max_errors} errors. Fix and re-run.")
             out_line(f"=== Result: {errors} errors, {warnings} warnings ({checks} checks) ===")
             result = "\n".join(output_lines)
         print(result)
@@ -201,6 +282,12 @@ def main():
         sys.exit(1)
 
     root = tree.getroot()
+
+    foreign_hint = foreign_validator_hint(root, resolved_path)
+    if foreign_hint is not None and foreign_hint["skill"] not in ("epf-validate", "erf-validate"):
+        report_error(foreign_hint["error"])
+        finalize()
+        sys.exit(1)
 
     # --- Check 1: Root structure ---
     check1_ok = True
@@ -674,6 +761,9 @@ def main():
             files_checked += 1
 
         form_xml = os.path.join(obj_dir, "Forms", fn, "Ext", "Form.xml")
+        # правка ядра (06.12.2026): обычная форма — Form.bin, а не Form.xml
+        if not os.path.isfile(form_xml) and os.path.isfile(os.path.join(obj_dir, "Forms", fn, "Ext", "Form.bin")):
+            form_xml = os.path.join(obj_dir, "Forms", fn, "Ext", "Form.bin")
         if not os.path.isfile(form_xml):
             report_error(f"9. Missing form layout: Forms/{fn}/Ext/Form.xml")
             check9_ok = False
@@ -758,7 +848,11 @@ def main():
                     check10_ok = False
 
                 f_type = f_props.find(f"{{{MD_NS}}}FormType")
-                if f_type is not None and f_type.text != "Managed":
+                # правка ядра (06.12.2026): обычная форма с Form.bin — штатный вид для обычного приложения
+                if f_type is not None and f_type.text == "Ordinary" and os.path.isfile(
+                        os.path.join(obj_dir, "Forms", fn, "Ext", "Form.bin")):
+                    pass
+                elif f_type is not None and f_type.text != "Managed":
                     report_warn(f"10. Form '{fn}': FormType is '{f_type.text}' (expected 'Managed')")
 
             forms_checked += 1

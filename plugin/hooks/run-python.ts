@@ -1,11 +1,10 @@
-// Запуск Python из модов — единственный путь: «python» напрямую из мода не запускать (сверяет contour-tests §76)
+// Запуск Python из модов — единственный путь: «python» напрямую из мода не запускать (сверяет contour-tests)
 import type { EngineInterface, ProcessRunInit, ProcessRunResult } from 'claude-code'
 
 // cmd разбирает их сам: & и | режут команду, % раскрывает переменные; кавычки движка от % не спасают
 const CMD_UNSAFE = /[&|<>^%!"]/
 
-/** Псевдоним из WindowsApps первым в PATH движок не запускает («failed to start»), а через cmd он работает, как у хуков.
- *  Обходной путь не берёт аргумент со спецсимволом cmd и не ищет python в текущей папке: там может лежать чужой python.bat. */
+/** Псевдоним python из WindowsApps движок не запускает — обход через cmd, без спецсимволов и без чужого python.bat из текущей папки. */
 export async function runPython (run: EngineInterface['process']['run'], args: readonly string[], init: ProcessRunInit): Promise<ProcessRunResult> {
   try {
     return await run(['python', ...args], init)

@@ -1,5 +1,4 @@
-// Мод «кнопка проверок»: команда /check запускает в фоне проверку проекта (tools/checks/project-check.py плагина:
-// изменённые модули .bsl, проектные доки, секреты к коммиту, запреты проекта, программы ядра), вердикт — уведомлением.
+// Мод «кнопка проверок»: /check запускает в фоне tools/checks/project-check.py (модули .bsl, доки, секреты, запреты, программы), вердикт — уведомлением.
 // Модуль плагина один (hooks.json): подключается из status-band.tsx.
 import { atom, update } from 'claude-code'
 import type { EngineInterface, On } from 'claude-code'

@@ -1,34 +1,67 @@
-"""UserPromptSubmit: подсказка в следующем ходе — что проверки конца хода отметили в прошлых ответах этой сессии.
+"""UserPromptSubmit: доводит до модели, что проверки конца хода отметили в прошлых ответах сессии (stop-guard видит только владелец).
 
-Читает logs/answer-check.jsonl (строки этой сессии, дописанные после прошлого показа), печатает короткий перечень
-«правило — что найдено — как исправить» и запоминает, докуда показано (logs/answer-feedback.json). Так наблюдение
-stop-guard, которое видит только владелец (systemMessage), доходит до модели (решение владельца 17.10.2026, выпуск 4.8.0).
-Строки с пометкой shown (подсказку модель уже получила в момент правки) не повторяются. Молчит, когда нечего сказать;
-ошибка — молча.
+Новые строки сессии из logs/answer-check.jsonl (кроме shown) — перечнем «правило — что найдено — как исправить»; позиция — в logs/answer-feedback.json.
 """
+
 import json
 import os
 import sys
 
 FIX = {
-    'questions-as-options': ('process/questions-as-options', 'вопрос владельцу — окном вариантов, рекомендуемый вариант первым'),
+    'questions-as-options': (
+        'process/questions-as-options',
+        'вопрос владельцу — окном вариантов, рекомендуемый вариант первым',
+    ),
     'work-through-tools': ('tools/work-through-tools', 'называть только те инструменты, что вызывались в этом ходе'),
     'two-axis-code-review': ('code/two-axis-code-review', 'итог ревью — два вердикта: «Стандарты:» и «Спека:»'),
-    'tool-calls-not-chat-text': ('process/tool-calls-not-chat-text', 'выполняемое — настоящим вызовом инструмента, не текстом в ответе'),
-    'design-before-code': ('design/design-before-code', 'до создания объектов — проработка по пунктам и согласование окном вариантов'),
+    'tool-calls-not-chat-text': (
+        'process/tool-calls-not-chat-text',
+        'выполняемое — настоящим вызовом инструмента, не текстом в ответе',
+    ),
+    'design-before-code': (
+        'design/design-before-code',
+        'до создания объектов — проработка по пунктам и согласование окном вариантов',
+    ),
     'five-role-design-review': ('design/five-role-design-review', 'до реализации — консилиум пяти ролей и единый план'),
-    'bug-diagnosis-loop': ('code/bug-diagnosis-loop', 'баг — сперва автоматическое репро и красный тест; метки [DEBUG-…] вычистить'),
-    'journal-placement': ('process/journal-placement', 'правки конфигурации — в docs/worklog.md и docs/changelog.md её репозитория'),
-    'config-git-forks-and-merges': ('platform/config-git-forks-and-merges', 'перенос между ветками — merge или cherry-pick, не копированием'),
-    'ask-before-changing': ('process/ask-before-changing', 'общие модули, роли, корень — после «да» владельца; на вопрос — сперва ответ'),
-    'token-economy-and-local-tools': ('process/token-economy-and-local-tools', 'читать точечно, прочитанное не перечитывать'),
-    'probe-tool-capabilities': ('tools/probe-tool-capabilities', 'флаг программы — подтвердить --help или прогоном, потом советовать'),
-    'naming-and-module-design': ('code/naming-and-module-design', 'постфикс общего модуля — по его флагам (std469); переименовать до коммита'),
-    'requirements-by-interview': ('design/requirements-by-interview', 'факт добывается инструментом, владельцу — только решения'),
+    'bug-diagnosis-loop': (
+        'code/bug-diagnosis-loop',
+        'баг — сперва автоматическое репро и красный тест; метки [DEBUG-…] вычистить',
+    ),
+    'journal-placement': (
+        'process/journal-placement',
+        'правки конфигурации — в docs/worklog.md и docs/changelog.md её репозитория',
+    ),
+    'config-git-forks-and-merges': (
+        'platform/config-git-forks-and-merges',
+        'перенос между ветками — merge или cherry-pick, не копированием',
+    ),
+    'ask-before-changing': (
+        'process/ask-before-changing',
+        'общие модули, роли, корень — после «да» владельца; на вопрос — сперва ответ',
+    ),
+    'token-economy-and-local-tools': (
+        'process/token-economy-and-local-tools',
+        'читать точечно, прочитанное не перечитывать',
+    ),
+    'probe-tool-capabilities': (
+        'tools/probe-tool-capabilities',
+        'флаг программы — подтвердить --help или прогоном, потом советовать',
+    ),
+    'naming-and-module-design': (
+        'code/naming-and-module-design',
+        'постфикс общего модуля — по его флагам (std469); переименовать до коммита',
+    ),
+    'requirements-by-interview': (
+        'design/requirements-by-interview',
+        'факт добывается инструментом, владельцу — только решения',
+    ),
     'stop-gate-warn': ('tools/full-checker-set-before-done', 'после правки 1С — полный набор проверок в том же ходе'),
-    'stop-gate-skipped': ('tools/full-checker-set-before-done', 'гейт пропустил ход без проверок — сделай недостающие проверки сейчас'),
+    'stop-gate-skipped': (
+        'tools/full-checker-set-before-done',
+        'гейт пропустил ход без проверок — сделай недостающие проверки сейчас',
+    ),
 }
-TAIL = 512 * 1024   # новая сессия читает журнал не с начала: строки сессии появляются только после её старта
+TAIL = 512 * 1024  # новая сессия читает журнал не с начала: строки сессии появляются только после её старта
 
 
 def main():
@@ -67,7 +100,7 @@ def main():
         rec[0] += 1
         rec[1] = str(o.get('sample') or '')
     state[sid] = pos + cut
-    if len(state) > 50:   # старые сессии не копятся: остаются 50 последних по месту в журнале
+    if len(state) > 50:  # старые сессии не копятся: остаются 50 последних по месту в журнале
         state = dict(sorted(state.items(), key=lambda kv: kv[1] if isinstance(kv[1], int) else 0)[-50:])
     try:
         with open(state_path, 'w', encoding='utf-8', newline='\n') as f:
@@ -76,11 +109,16 @@ def main():
         pass
     if not found:
         return
-    lines = ['⚠ answer-feedback: проверки конца хода отметили в прошлых ответах этой сессии нарушения правил ядра. Если это ещё '
-             'актуально — исправь в этом ходе; если срабатывание ложное — скажи об этом владельцу одной строкой.']
+    lines = [
+        '⚠ answer-feedback: проверки конца хода отметили в прошлых ответах этой сессии нарушения правил ядра. Если это ещё '
+        'актуально — исправь в этом ходе; если срабатывание ложное — скажи об этом владельцу одной строкой.'
+    ]
     for k, (kind, (count, sample)) in enumerate(found.items(), 1):
         doc, fix = FIX[kind]
-        lines.append('%d) %s (docs/%s.md)%s — %s. Найдено: %s' % (k, kind, doc, ' ×%d' % count if count > 1 else '', fix, sample[:220]))
+        lines.append(
+            '%d) %s (docs/%s.md)%s — %s. Найдено: %s'
+            % (k, kind, doc, ' ×%d' % count if count > 1 else '', fix, sample[:220])
+        )
     sys.stdout.buffer.write(('\n'.join(lines[:9]) + '\n').encode('utf-8'))
     sys.stdout.flush()
 

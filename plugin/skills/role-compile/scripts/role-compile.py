@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# role-compile v1.47 — Compile 1C role from JSON
+# role-compile v1.51 — Compile 1C role from JSON
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 import argparse
 import json
@@ -10,6 +10,42 @@ import uuid
 import xml.etree.ElementTree as ET
 
 from lxml import etree
+
+# --- Булевы флаги DSL: прощающий ввод ---
+# Флаг строкой или числом — однозначная ошибка автора JSON: true|да|истина|1 / false|нет|ложь|0 (без
+# регистра; 1/0 — и числом) приводим к bool молча. Иное — ошибка без записи: молчаливое «false» из «yes»
+# хуже отказа. Без общего читателя порты расходились: PS (-eq) принимал "false", py (is) — нет.
+def to_dsl_bool(value, key, default):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        t = value.strip().lower()
+        if t in ('true', 'да', 'истина', '1'):
+            return True
+        if t in ('false', 'нет', 'ложь', '0'):
+            return False
+    elif isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+    shown = f'"{value}"' if isinstance(value, str) else f"{value}"
+    print(f"[ERROR] {key} = {shown}: expected true or false", file=sys.stderr)
+    sys.exit(1)
+
+
+def get_dsl_bool(obj, keys, default):
+    """Первый найденный ключ из keys (синонимы, без регистра) → to_dsl_bool; не dict / нет ключа → default."""
+    if not isinstance(obj, dict):
+        return default
+    for k in keys:
+        for actual in obj:
+            if isinstance(actual, str) and actual.lower() == k.lower():
+                return to_dsl_bool(obj[actual], k, default)
+    return default
+
 
 # Регистронезависимый ввод — паритет с PS1: в PowerShell имена параметров и [ValidateSet]
 # регистр не различают, в argparse совпадение точное.
@@ -778,16 +814,28 @@ PRESETS = {
 }
 
 
+# Регистр не важен: русский синоним или каноничное английское имя → каноничное английское.
+TYPE_ALIASES_CI = {k.lower(): v for k, v in TYPE_ALIASES.items()}
+for _alias_value in set(TYPE_ALIASES.values()):
+    TYPE_ALIASES_CI.setdefault(_alias_value.lower(), _alias_value)
+RIGHT_ALIASES_CI = {k.lower(): v for k, v in RIGHT_ALIASES.items()}
+for _right_value in set(RIGHT_ALIASES.values()):
+    RIGHT_ALIASES_CI.setdefault(_right_value.lower(), _right_value)
+
+
 def translate_object_name(name):
+    # Имя чередует тип и имя: Тип.Имя[.Тип.Имя...]. Переводим только позиции типа: иначе объект
+    # или реквизит с именем, совпадающим с русским типом («Документ», «Обработка»), уходит как
+    # Document/DataProcessor — узел не находится или пишется под чужим именем.
     parts = name.split('.')
     result = []
-    for p in parts:
-        result.append(TYPE_ALIASES.get(p, p))
+    for i, p in enumerate(parts):
+        result.append(TYPE_ALIASES_CI.get(p.lower(), p) if i % 2 == 0 else p)
     return '.'.join(result)
 
 
 def translate_right_name(name):
-    return RIGHT_ALIASES.get(name, name)
+    return RIGHT_ALIASES_CI.get(name.lower(), name)
 
 
 def get_object_type(object_name):
@@ -1243,10 +1291,10 @@ def validate_object_name(object_name):
 
 def resolve_preset(object_type, preset_name):
     preset = preset_name.lstrip('@')
-    if preset not in PRESETS:
+    if preset.lower() not in PRESETS:
         print(f"WARNING: Unknown preset '@{preset}'. Known: @view, @edit", file=sys.stderr)
         return []
-    type_map = PRESETS[preset]
+    type_map = PRESETS[preset.lower()]
     if object_type not in type_map:
         available = []
         for k in PRESETS:
@@ -1500,7 +1548,7 @@ def parse_object_entry(entry):
             for p_name, p_value in entry['rights'].items():
                 r_name = translate_right_name(p_name)
                 validate_right_name(obj_name, r_name)
-                bool_val = 'true' if p_value is True or str(p_value) == 'True' else 'false'
+                bool_val = 'true' if to_dsl_bool(p_value, p_name, False) else 'false'
                 if r_name not in rights_map:
                     rights_order.append(r_name)
                 rights_map[r_name] = {'Value': bool_val, 'Condition': None}

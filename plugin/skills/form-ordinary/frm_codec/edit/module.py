@@ -14,7 +14,7 @@ from .globals import GLOBAL_METHODS, GLOBAL_PROPERTIES
 
 # ── Модуль формы ──
 
-def append_procedure(text, name, params=(), body=(), unverified=False):
+def append_procedure(text, name, params=(), body=(), unverified=False, kind="Процедура"):
     """Дописывает процедуру в конец `form.bsl`. Принимает и возвращает байты.
 
     Работа идёт с байтами, а не со строкой, чтобы сохранить BOM и перевод строк файла (CRLF, если он есть в
@@ -67,10 +67,37 @@ def append_procedure(text, name, params=(), body=(), unverified=False):
                         f"именем платформа не скомпилирует ({name!r}), а сказать об этом она "
                         "может только человеку в конфигураторе")
     newline = b"\r\n" if b"\r\n" in raw else b"\n"
-    head = f"Процедура {name}({', '.join(params)})".encode("utf-8")
-    lines = [b""] + [head] + [("\t" + line).encode("utf-8") for line in body] \
-        + ["КонецПроцедуры".encode("utf-8"), b""]
+    # правка ядра (06.12.2026): вид метода и место вставки — перед операторами тела модуля
+    kinds = {"процедура": ("Процедура", "КонецПроцедуры"), "procedure": ("Процедура", "КонецПроцедуры"),
+             "функция": ("Функция", "КонецФункции"), "function": ("Функция", "КонецФункции")}
+    if str(kind).casefold() not in kinds:
+        raise EditError(f"вид метода {kind!r}: допустимы «Процедура» и «Функция»")
+    opener, closer = kinds[str(kind).casefold()]
+    head = f"{opener} {name}({', '.join(params)})".encode("utf-8")
+    method = [head] + [("\t" + line).encode("utf-8") for line in body] + [closer.encode("utf-8")]
+    split_at = _dc_body_start(raw)
+    if split_at is not None:
+        rows = raw.split(newline)
+        return newline.join(rows[:split_at] + [b""] + method + rows[split_at:])
+    lines = [b""] + method + [b""]
     return raw.rstrip(b"\r\n") + newline + newline.join(lines)
+
+
+def _dc_body_start(raw):
+    """Правка ядра (06.12.2026): номер строки (с 0) сразу после последнего конца метода, если за ним идут
+    операторы тела модуля; иначе None. Строки `#…` (области, инструкции препроцессора) операторами не считаются."""
+    text = raw.decode("utf-8-sig", errors="replace")
+    rows = _code_lines(text)
+    last_end = None
+    for index, (_number, code, _outside) in enumerate(rows):
+        if _re.match(r"\s*(?:КонецПроцедуры|КонецФункции|EndProcedure|EndFunction)\b", code, _re.IGNORECASE):
+            last_end = index
+    if last_end is None:
+        return None
+    tail = [code.strip() for _n, code, _o in rows[last_end + 1:]]
+    if any(c and not c.startswith("#") for c in tail):
+        return last_end + 1
+    return None
 
 
 # Зарезервированные слова встроенного языка взяты из таблицы справочника (`1c8-doc`, «Формат исходных текстов

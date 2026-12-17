@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# web-publish v1.16 — Publish 1C infobase via Apache (+_version_dir/_version_key: общий эталон db-семейства)
+# web-publish v1.21 — Publish 1C infobase via Apache (+_version_dir/_version_key: общий эталон db-семейства)
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 """
@@ -15,14 +15,15 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
 import sys
 import tempfile
 import time
 import urllib.request
 import zipfile
 import hashlib  # dev_core: сверка архива Apache по SHA256
-from xml.sax.saxutils import escape as _dc_xml_escape
 
 try:
     import psutil
@@ -129,12 +130,18 @@ def clean_path(value, param=""):
     return v
 
 
+def _expand_path_ref(path):
+    """%ИМЯ% в пути базы — значение из окружения (правка ядра: реестр без имени профиля); переменной нет — как есть."""
+    return re.sub(r'%([A-Za-z_][\w()]*)%', lambda m: os.environ.get(m.group(1), m.group(0)), path)
+
+
 def resolve_infobase_path(path):
     """Относительный путь к базе — от корня проекта (каталог .v8-project.json, вверх от рабочего
     каталога), как configSrc; без файла проекта — от рабочего каталога. Платформе уходит только
     абсолютный: ibcmd считает относительный --db-path от каталога --data, а он у навыков временный."""
     if not path:
         return path
+    path = _expand_path_ref(path)   # патч ядра: %ИМЯ% из окружения
     # Абсолютный на Windows — только с диском и разделителем или UNC, как в PS-порте; «\\x» берёт
     # диск базового каталога (os.path.join); «C:x» отклоняет ещё clean_path. На POSIX — os.path.isabs.
     absolute = re.match(r"^([A-Za-z]:[\\/]|[\\/]{2})", path) if os.name == "nt" else os.path.isabs(path)
@@ -160,6 +167,14 @@ def resolve_infobase_path(path):
     return path
 
 
+def vrd_value(value):
+    """The ib attribute is XML, and its value is also a 1C connection string."""
+    if value is None:
+        return ""
+    v = str(value).replace('"', '""')
+    return v.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+
+
 def find_project_database(args):
     """Запись базы в реестре, соответствующая переданному соединению. None, если не найдена."""
     pf = _sg_find_v8project(os.getcwd())
@@ -171,7 +186,7 @@ def find_project_database(args):
     except Exception:
         return None
     for db in proj.get("databases") or []:
-        if args.InfoBasePath and db.get("path") and same_path(os.path.join(os.path.dirname(pf), db["path"]), args.InfoBasePath):
+        if args.InfoBasePath and db.get("path") and same_path(os.path.join(os.path.dirname(pf), _expand_path_ref(db["path"])), args.InfoBasePath):
             return db
         if args.InfoBaseServer and args.InfoBaseRef and db.get("server") and db.get("ref"):
             if (db["server"].lower() == args.InfoBaseServer.lower()
@@ -256,12 +271,6 @@ def check_port_in_use(port):
     return None
 
 
-def _dc_vrd_value(value):
-    """dev_core: значение строки соединения внутри атрибута ib: кавычка удваивается (правило строки соединения 1С),
-    затем & < > " — сущности XML. Без этого такой знак в пароле или пути давал битый default.vrd при «Публикация готова»."""
-    return _dc_xml_escape(str(value).replace('"', '""'), {'"': '&quot;'})
-
-
 def _dc_project_root():
     """dev_core: корень проекта — вверх от текущей папки до .v8-project.json; иначе прежний расчёт от скрипта."""
     d = os.path.abspath(os.getcwd())
@@ -275,6 +284,301 @@ def _dc_project_root():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     return os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(script_dir))))
 
+
+
+# --- secret:// password references -----------------------------------------
+# A password may be a reference resolved by the skill itself; only `env` and providers from the
+# user's trusted config are resolved. Every other string is a literal password. The value never
+# reaches stdout/stderr or an error message.
+SECRET_PREFIX = "secret://"
+SECRET_CONFIG_ENV = "CC_1C_SKILLS_SECRETS_CONFIG"
+SECRET_CONFIG_VERSION = 1
+SECRET_DEFAULT_TIMEOUT_MS = 10000
+SECRET_MAX_STDOUT_BYTES = 1024 * 1024
+SECRET_MAX_TIMEOUT_MS = 300000
+SECRET_PROVIDER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+class SecretError(Exception):
+    def __init__(self, message, code):
+        super().__init__(message)
+        self.code = code
+
+
+def is_secret_ref(value):
+    return isinstance(value, str) and value.startswith(SECRET_PREFIX)
+
+
+def parse_secret_ref(value):
+    """{provider, ref} for a syntactically valid reference, None otherwise."""
+    if not is_secret_ref(value):
+        return None
+    rest = value[len(SECRET_PREFIX):]
+    i = rest.find("/")
+    if i <= 0:
+        return None
+    provider, ref = rest[:i], rest[i + 1:]
+    if not SECRET_PROVIDER_RE.match(provider) or ref == "":
+        return None
+    return {"provider": provider, "ref": ref}
+
+
+def _show_ref(value):
+    s = re.sub(r"\s+", " ", str(value)).strip()
+    return s[:197] + "..." if len(s) > 200 else s
+
+
+def _normalize_timeout(value):
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        return SECRET_DEFAULT_TIMEOUT_MS
+    return min(value, SECRET_MAX_TIMEOUT_MS)
+
+
+def _secret_absolute_path(path):
+    return isinstance(path, str) and path != "" and os.path.isabs(path)
+
+
+def secret_config_path():
+    """Path to the user-level provider config; the override must be absolute."""
+    if SECRET_CONFIG_ENV in os.environ:
+        value = os.environ.get(SECRET_CONFIG_ENV) or ""
+        if not _secret_absolute_path(value):
+            raise SecretError("%s must be an absolute path" % SECRET_CONFIG_ENV, "SECRET_CONFIG")
+        return value
+    if os.name == "nt":
+        base = os.environ.get("APPDATA") or ""
+        if not _secret_absolute_path(base):
+            home = os.path.expanduser("~")
+            if not home or home == "~":
+                raise SecretError("cannot determine the user config directory; set %s"
+                                  % SECRET_CONFIG_ENV, "SECRET_CONFIG")
+            base = os.path.join(home, "AppData", "Roaming")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or ""
+        if not _secret_absolute_path(base):
+            home = os.path.expanduser("~")
+            if not home or home == "~":
+                raise SecretError("cannot determine the user config directory; set %s"
+                                  % SECRET_CONFIG_ENV, "SECRET_CONFIG")
+            base = os.path.join(home, ".config")
+    return os.path.join(base, "cc-1c-skills", "secrets.json")
+
+
+def _validate_secret_provider(config_path, name, entry):
+    if not SECRET_PROVIDER_RE.match(name):
+        raise SecretError('%s: invalid provider name "%s"' % (config_path, name), "SECRET_CONFIG")
+    if name == "env":
+        raise SecretError('%s: provider name "env" is reserved' % config_path, "SECRET_CONFIG")
+    if not isinstance(entry, dict):
+        raise SecretError('%s: provider "%s" must be an object' % (config_path, name), "SECRET_CONFIG")
+    for key in entry:
+        if key not in ("command", "args", "timeoutMs"):
+            raise SecretError('%s: provider "%s": unknown key "%s"' % (config_path, name, key),
+                              "SECRET_CONFIG")
+    command = entry.get("command")
+    if not isinstance(command, str) or command.strip() == "":
+        raise SecretError('%s: provider "%s": "command" must be a non-empty string'
+                          % (config_path, name), "SECRET_CONFIG")
+    args = entry.get("args")
+    if not isinstance(args, list) or any(not isinstance(a, str) for a in args):
+        raise SecretError('%s: provider "%s": "args" must be an array of strings'
+                          % (config_path, name), "SECRET_CONFIG")
+    if not any("{ref}" in a for a in args):
+        raise SecretError('%s: provider "%s": "args" must contain "{ref}"'
+                          % (config_path, name), "SECRET_CONFIG")
+    timeout_ms = None
+    if "timeoutMs" in entry:
+        timeout_ms = entry["timeoutMs"]
+        if (isinstance(timeout_ms, bool) or not isinstance(timeout_ms, int)
+                or timeout_ms <= 0 or timeout_ms > SECRET_MAX_TIMEOUT_MS):
+            raise SecretError('%s: provider "%s": "timeoutMs" must be a positive integer <= %d'
+                              % (config_path, name, SECRET_MAX_TIMEOUT_MS), "SECRET_CONFIG")
+    return {"command": command.strip(), "args": list(args), "timeoutMs": timeout_ms}
+
+
+def load_secret_providers(config_path):
+    """{path, exists, providers}. A missing default file is normal; a missing override is not."""
+    if not os.path.exists(config_path):
+        return {"path": config_path, "exists": False, "providers": {}}
+    try:
+        with open(config_path, "rb") as f:
+            raw_bytes = f.read()
+    except FileNotFoundError:
+        return {"path": config_path, "exists": False, "providers": {}}
+    except OSError as e:
+        raise SecretError("%s: cannot read the config (%s)" % (config_path, e), "SECRET_CONFIG")
+    try:
+        if raw_bytes.startswith(b"\xef\xbb\xbf"):
+            raw = raw_bytes[3:].decode("utf-8")
+        elif raw_bytes.startswith(b"\xff\xfe"):
+            raw = raw_bytes[2:].decode("utf-16-le")
+        elif raw_bytes.startswith(b"\xfe\xff"):
+            raw = raw_bytes[2:].decode("utf-16-be")
+        else:
+            raw = raw_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise SecretError("%s: not valid JSON" % config_path, "SECRET_CONFIG")
+    try:
+        value = json.loads(raw)
+    except Exception:
+        # Never echo the parser text: it can quote a snippet of the file.
+        raise SecretError("%s: not valid JSON" % config_path, "SECRET_CONFIG")
+    if not isinstance(value, dict):
+        raise SecretError("%s: the top level must be an object" % config_path, "SECRET_CONFIG")
+    version = value.get("version")
+    if isinstance(version, bool) or not isinstance(version, int) or version != SECRET_CONFIG_VERSION:
+        if "version" not in value:
+            raise SecretError('%s: "version": %d is required (this is not a cc-1c-skills secrets config)'
+                              % (config_path, SECRET_CONFIG_VERSION), "SECRET_CONFIG")
+        raise SecretError('%s: unsupported "version": %s (expected %d)'
+                          % (config_path, json.dumps(version), SECRET_CONFIG_VERSION), "SECRET_CONFIG")
+    providers = {}
+    for name, entry in value.items():
+        if name == "version":
+            continue
+        providers[name] = _validate_secret_provider(config_path, name, entry)
+    return {"path": config_path, "exists": True, "providers": providers}
+
+
+def _kill_provider_tree(proc):
+    if proc is None or proc.pid is None:
+        return
+    if os.name == "nt":
+        try:
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        except Exception:
+            pass
+    else:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+
+
+def run_provider(provider, spec, ref, timeout_ms=None):
+    """Run a provider; stdout is the value, stderr is discarded, the value never leaks."""
+    ms = _normalize_timeout(timeout_ms if timeout_ms is not None else spec.get("timeoutMs"))
+    args = [a.replace("{ref}", ref) for a in spec["args"]]
+    label = "secret://%s/%s" % (provider, _show_ref(ref))
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "shell": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen([spec["command"]] + args, **kwargs)
+    except OSError as e:
+        hint = ""
+        if spec["command"].lower().endswith((".cmd", ".bat")):
+            hint = " (a Windows .cmd/.bat shim needs an .exe or a Node adapter; shell is disabled)"
+        raise SecretError('%s: cannot start provider "%s": %s%s' % (label, provider, e, hint),
+                          "SECRET_SPAWN")
+
+    state = {"size": 0, "overflow": False, "chunks": []}
+    lock = threading.Lock()
+
+    def reader():
+        try:
+            while True:
+                chunk = os.read(proc.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                with lock:
+                    state["size"] += len(chunk)
+                    if state["size"] > SECRET_MAX_STDOUT_BYTES:
+                        state["overflow"] = True
+                        _kill_provider_tree(proc)
+                        break
+                    state["chunks"].append(chunk)
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=reader, daemon=True)
+    thread.start()
+    timed_out = False
+    try:
+        proc.wait(timeout=ms / 1000.0)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_provider_tree(proc)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    thread.join(timeout=1.0)
+    reader_stuck = thread.is_alive()
+    with lock:
+        overflow = state["overflow"]
+        data = b"".join(state["chunks"])
+    if overflow:
+        raise SecretError('%s: provider "%s" output exceeded %d bytes'
+                          % (label, provider, SECRET_MAX_STDOUT_BYTES), "SECRET_TOO_LARGE")
+    if timed_out:
+        raise SecretError('%s: provider "%s" timed out after %d ms' % (label, provider, ms),
+                          "SECRET_TIMEOUT")
+    if reader_stuck:
+        _kill_provider_tree(proc)
+        raise SecretError('%s: provider "%s" did not finish writing stdout'
+                          % (label, provider), "SECRET_EXIT")
+    if proc.returncode is None:
+        _kill_provider_tree(proc)
+        raise SecretError('%s: provider "%s" did not exit' % (label, provider), "SECRET_EXIT")
+    if proc.returncode != 0:
+        if proc.returncode < 0:
+            raise SecretError('%s: provider "%s" failed (signal %d)'
+                              % (label, provider, -proc.returncode), "SECRET_EXIT")
+        raise SecretError('%s: provider "%s" failed (exit %d)'
+                          % (label, provider, proc.returncode), "SECRET_EXIT")
+    value = data.decode("utf-8", errors="replace")
+    if value.endswith("\r\n"):
+        value = value[:-2]
+    elif value.endswith("\n"):
+        value = value[:-1]
+    if value == "":
+        raise SecretError('%s: provider "%s" returned an empty value' % (label, provider),
+                          "SECRET_EMPTY")
+    return value
+
+
+def resolve_secret(value, timeout_ms=None):
+    """Resolve a password. Anything that is not a registered reference is a literal."""
+    if not is_secret_ref(value):
+        return value
+    parsed = parse_secret_ref(value)
+    if not parsed:
+        return value
+    provider, ref = parsed["provider"], parsed["ref"]
+    if provider == "env":
+        if ref in os.environ:
+            return os.environ[ref]
+        raise SecretError("secret://env/%s: environment variable %s is not set"
+                          % (_show_ref(ref), _show_ref(ref)), "SECRET_ENV_MISSING")
+    explicit = SECRET_CONFIG_ENV in os.environ
+    config_path = secret_config_path()
+    config = load_secret_providers(config_path)
+    if explicit and not config["exists"]:
+        raise SecretError("%s: secrets config not found (%s)" % (config_path, SECRET_CONFIG_ENV),
+                          "SECRET_CONFIG")
+    spec = config["providers"].get(provider)
+    if spec is None:
+        return value
+    return run_provider(provider, spec, ref, timeout_ms)
+
+
+def reject_secret_user(label, value):
+    if is_secret_ref(value):
+        raise SecretError("%s: secret:// references are supported for the password only" % label,
+                          "SECRET_UNSUPPORTED")
 
 def _dc_sha256_ok(path, expected):
     """dev_core: архив совпадает с ожидаемым SHA256 (иначе удаляется); без ожидаемого хэш печатается для сверки."""
@@ -314,6 +618,8 @@ def main():
     parser.add_argument('-Manual', action='store_true', help='Do not download Apache — only check and give instructions')
     parser.add_argument('-Download', action='store_true', help='dev_core: allow downloading portable Apache (only with the owner consent)')
     parser.add_argument('-Sha256', type=str, default='', help='dev_core: expected SHA256 of the downloaded Apache archive')
+    parser.add_argument('-NoAuthGuard', action='store_true',
+                        help='core patch: no .htaccess 401 guard for a publication without -UserName')
     args = ci_parse_args(parser)
     args = _expand_secret_args(args)   # патч ядра: ${ИМЯ} из окружения
     args.InfoBasePath = clean_path(args.InfoBasePath, "-InfoBasePath")
@@ -405,6 +711,11 @@ def main():
                 print(f'Скачайте вручную: {download_page}')
                 sys.exit(1)
 
+            # правка ядра (06.12.2026): без User-Agent apachelounge.com отвечал 500; строку urlretrieve не трогаем —
+            # на неё опирается патч checkup-1029-skills
+            _dc_opener = urllib.request.build_opener()
+            _dc_opener.addheaders = [('User-Agent', 'Mozilla/5.0')]
+            urllib.request.install_opener(_dc_opener)
             urllib.request.urlretrieve(zip_url, tmp_zip)
             if not _dc_sha256_ok(tmp_zip, args.Sha256):
                 sys.exit(1)
@@ -499,20 +810,22 @@ def main():
     # --- Generate default.vrd ---
     vrd_path = os.path.join(publish_dir, 'default.vrd')
 
-    # dev_core: значения — в виде для атрибута ib; ниже эти поля args не читаются ни для чего другого
-    for _dc_key in ('InfoBaseServer', 'InfoBaseRef', 'InfoBasePath', 'UserName', 'Password'):
-        setattr(args, _dc_key, _dc_vrd_value(getattr(args, _dc_key)))
-
     ib_parts = []
     if args.InfoBaseServer and args.InfoBaseRef:
-        ib_parts.append(f'Srvr=&quot;{args.InfoBaseServer}&quot;')
-        ib_parts.append(f'Ref=&quot;{args.InfoBaseRef}&quot;')
+        ib_parts.append(f'Srvr=&quot;{vrd_value(args.InfoBaseServer)}&quot;')
+        ib_parts.append(f'Ref=&quot;{vrd_value(args.InfoBaseRef)}&quot;')
     else:
-        ib_parts.append(f'File=&quot;{args.InfoBasePath}&quot;')
+        ib_parts.append(f'File=&quot;{vrd_value(args.InfoBasePath)}&quot;')
+    try:
+        reject_secret_user("-UserName", args.UserName)
+        args.Password = resolve_secret(args.Password)
+    except SecretError as e:
+        print("Error: %s" % e)
+        sys.exit(1)
     if args.UserName:
-        ib_parts.append(f'Usr=&quot;{args.UserName}&quot;')
+        ib_parts.append(f'Usr=&quot;{vrd_value(args.UserName)}&quot;')
     if args.Password:
-        ib_parts.append(f'Pwd=&quot;{args.Password}&quot;')
+        ib_parts.append(f'Pwd=&quot;{vrd_value(args.Password)}&quot;')
         print('Внимание: пароль записан в default.vrd открытым текстом (так устроена публикация 1С). '
               'Рабочую базу так не публиковать.')
     ib_string = ';'.join(ib_parts) + ';'
@@ -533,6 +846,31 @@ def main():
         f.write(vrd_content.encode('utf-8'))
     print(f'default.vrd: {vrd_path}')
 
+    # правка ядра (06.12.2026): без -UserName запрос без заголовка Authorization 1С выполняет под учётной записью
+    # Windows процесса Apache (вход ОС) — на ПК разработчика это часто пользователь ИБ с полными правами.
+    # Такой запрос получает 401 и приглашение Basic; файл переживает повторную публикацию. -NoAuthGuard — не класть.
+    _dc_ht = os.path.join(publish_dir, '.htaccess')
+    _dc_mark = '# ones-core: защита публикации без учётки'
+    _dc_ours = False
+    if os.path.exists(_dc_ht):
+        with open(_dc_ht, encoding='utf-8-sig', errors='replace') as f:
+            _dc_ours = _dc_mark in f.read()
+    if not args.UserName and not args.NoAuthGuard:
+        if not os.path.exists(_dc_ht) or _dc_ours:
+            with open(_dc_ht, 'w', encoding='utf-8', newline='\n') as f:
+                f.write(_dc_mark + ' (' + app_name + ')\n'
+                        '# Запрос без заголовка Authorization получает 401 и приглашение Basic: войти можно только своим логином 1С.\n'
+                        '<If "-z req(\'Authorization\')">\n'
+                        '    Header always set WWW-Authenticate "Basic realm=\\"1C ' + app_name + '\\""\n'
+                        '    Redirect 401\n'
+                        '</If>\n')
+            print(f'.htaccess: запрос без учётки получает 401 ({_dc_ht})')
+        else:
+            print(f'Внимание: .htaccess уже есть и он не от ядра — оставлен как есть, защиту проверить вручную: {_dc_ht}')
+    elif _dc_ours:
+        os.remove(_dc_ht)
+        print('.htaccess с защитой снят: ' + ('публикация под заданным пользователем' if args.UserName else 'ключ -NoAuthGuard'))
+
     # --- Update httpd.conf ---
     conf_file = os.path.join(apache_path, 'conf', 'httpd.conf')
     if not os.path.exists(conf_file):
@@ -544,6 +882,12 @@ def main():
 
     apache_path_fwd = apache_path.replace('\\', '/')
     wsap_dll_fwd = wsap_dll.replace('\\', '/')
+    # правка ядра (06.12.2026): SRVROOT сверяется при каждой публикации — Apache, перенесённый в другую папку,
+    # иначе ищет модули и логи по старому пути
+    _dc_srv = re.search(r'(?m)^Define SRVROOT "?([^"\r\n]*)"?[ \t]*$', conf_content)
+    if _dc_srv and os.path.normcase(os.path.normpath(_dc_srv.group(1))) != os.path.normcase(os.path.normpath(apache_path)):
+        conf_content = re.sub(r'(?m)^Define SRVROOT .*$', lambda _m: f'Define SRVROOT "{apache_path_fwd}"', conf_content)
+        print(f'ServerRoot исправлен: {apache_path_fwd}')
     publish_dir_fwd = publish_dir.replace('\\', '/')
     vrd_path_fwd = vrd_path.replace('\\', '/')
 

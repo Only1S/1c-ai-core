@@ -14,9 +14,9 @@
 
 | Файл и версия | Для чего | Источник | Лицензия |
 |---|---|---|---|
-| bsl-indexer-windows-x64.zip 1.17.1 | индексатор кода 1С — поиск по коду, вызовы и связи (MCP-сервер code-index) | [Regsorm/code-index-mcp](https://github.com/Regsorm/code-index-mcp) | **MIT** |
-| bsl-context-windows-x64.zip 0.24.1 | справка по встроенному языку и платформе 1С (MCP-сервер bsl-context) | [Regsorm/bsl-context](https://github.com/Regsorm/bsl-context) | **MIT (с атрибуцией двух авторов)** |
-| bsl-analyzer-windows-amd64.exe 0.4.6 | анализатор кода 1С — автоматическая проверка после каждой правки модуля .bsl | [itrous/bsl-analyzer](https://github.com/itrous/bsl-analyzer) | **LGPL-3.0-or-later (поставляемая сборка)** |
+| bsl-indexer-windows-x64.zip 1.19.11 | индексатор кода 1С — поиск по коду, вызовы и связи (MCP-сервер code-index) | [Regsorm/code-index-mcp](https://github.com/Regsorm/code-index-mcp) | **MIT** |
+| bsl-context-windows-x64.zip 0.25.0 | справка по встроенному языку и платформе 1С (MCP-сервер bsl-context) | [Regsorm/bsl-context](https://github.com/Regsorm/bsl-context) | **MIT (с атрибуцией двух авторов)** |
+| bsl-analyzer-app-windows-amd64.exe 0.4.10 | анализатор кода 1С — автоматическая проверка после каждой правки модуля .bsl | [itrous/bsl-analyzer](https://github.com/itrous/bsl-analyzer) | **LGPL-3.0-or-later (поставляемая сборка)** |
 | mcp-bsl-context-0.3.2.jar 0.3.2 | синтаксис и объектная модель платформы 1С (MCP-сервер bsl-platform; нужна Java 17 или новее) | [alkoleft/mcp-bsl-platform-context](https://github.com/alkoleft/mcp-bsl-platform-context) | **MIT** |
 | 1c-formsserver, архив коммита cd3f56e | сервер `1c-forms` — проверка и сборка управляемых форм | [Desko77/1c-formsserver](https://github.com/Desko77/1c-formsserver) | **MIT** |
 | MCP_Toolkit.epf 1.10.0 | обработка для базы 1С: через неё сервер 1c-toolkit выполняет запросы и код в тестовой базе (открывается в базе вручную) | [ROCTUP/1c-mcp-toolkit](https://github.com/ROCTUP/1c-mcp-toolkit) | **GPL-3.0** |
@@ -25,7 +25,7 @@
 | OneScript-2.2.0-win-x64.zip 2.2.0 | исполнитель скриптов OneScript для vanessa-runner (необязательная запись, `--only onescript …`) | [EvilBeaver/OneScript](https://github.com/EvilBeaver/OneScript) | **MPL-2.0** |
 | vanessa-runner-3.0.2.ospx 3.0.2 | запуск сценариев Vanessa Automation без интерфейса (пакет opm; зависимости — из hub.oscript.io) | [vanessa-opensource/vanessa-runner](https://github.com/vanessa-opensource/vanessa-runner) | **MPL-2.0** |
 | add-6.9.5.ospx 6.9.5 | Vanessa Automation Driven Development, `bddRunner.epf` (пакет opm) | [vanessa-opensource/add](https://github.com/vanessa-opensource/add) | **MPL-2.0** |
-| vanessa-automation-single.1.2.043.47.zip 1.2.043.47 | движок сценариев Vanessa Automation (`vanessa-automation-single.epf`), харнесс передаёт его vrunner | [Pr-Mex/vanessa-automation](https://github.com/Pr-Mex/vanessa-automation) | **BSD-3-Clause** |
+| vanessa-automation-single.1.2.043.54.zip 1.2.043.54 | движок сценариев Vanessa Automation (`vanessa-automation-single.epf`), харнесс передаёт его vrunner | [Pr-Mex/vanessa-automation](https://github.com/Pr-Mex/vanessa-automation) | **BSD-3-Clause** |
 | obfuscator.zip, версия выпуска ядра | закрытый движок обфускации кода 1С для `/ones-core:protect` (необязательная запись, `--only obfuscator`) | страница Release этого канала, ассет выпуска; сумма сверяется по `sha256.txt` внутри архива | **закрытая лицензия Only1S**, не MIT |
 
 Программы под GPL и LGPL не распространяются вместе с плагином — именно поэтому их ставит установщик, а не репозиторий.

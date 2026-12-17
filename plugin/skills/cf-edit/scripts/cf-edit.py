@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# cf-edit v1.31 — Edit 1C configuration root (Configuration.xml)
+# cf-edit v1.37 — Edit 1C configuration root (Configuration.xml)
 # Source: https://github.com/Nikolay-Shirokov/cc-1c-skills
 
 import argparse
@@ -12,6 +12,42 @@ import sys
 import uuid as _uuid
 from html import escape as html_escape
 from lxml import etree
+
+# --- Булевы флаги DSL: прощающий ввод ---
+# Флаг строкой или числом — однозначная ошибка автора JSON: true|да|истина|1 / false|нет|ложь|0 (без
+# регистра; 1/0 — и числом) приводим к bool молча. Иное — ошибка без записи: молчаливое «false» из «yes»
+# хуже отказа. Без общего читателя порты расходились: PS (-eq) принимал "false", py (is) — нет.
+def to_dsl_bool(value, key, default):
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        t = value.strip().lower()
+        if t in ('true', 'да', 'истина', '1'):
+            return True
+        if t in ('false', 'нет', 'ложь', '0'):
+            return False
+    elif isinstance(value, (int, float)):
+        if value == 1:
+            return True
+        if value == 0:
+            return False
+    shown = f'"{value}"' if isinstance(value, str) else f"{value}"
+    print(f"[ERROR] {key} = {shown}: expected true or false", file=sys.stderr)
+    sys.exit(1)
+
+
+def get_dsl_bool(obj, keys, default):
+    """Первый найденный ключ из keys (синонимы, без регистра) → to_dsl_bool; не dict / нет ключа → default."""
+    if not isinstance(obj, dict):
+        return default
+    for k in keys:
+        for actual in obj:
+            if isinstance(actual, str) and actual.lower() == k.lower():
+                return to_dsl_bool(obj[actual], k, default)
+    return default
+
 
 # Регистронезависимый ввод — паритет с PS1: в PowerShell имена параметров и [ValidateSet]
 # регистр не различают, в argparse совпадение точное.
@@ -1252,7 +1288,7 @@ def main():
             h = get_field(entry, ["height", "Height"])
             height = int(h) if h is not None else 10
             vis = get_field(entry, ["visibility", "Visibility"])
-            common = bool(vis) if vis is not None else True
+            common = to_dsl_bool(vis, 'visibility', True)
             roles = get_field(entry, ["roles"])
         else:
             print(f"Home page item must be string or object, got: {entry!r}", file=sys.stderr)
@@ -1263,7 +1299,7 @@ def main():
             for rname, rval in roles.items():
                 if not rname.startswith("Role.") and not UUID_RE.match(rname):
                     rname = f"Role.{rname}"
-                rval_s = str(bool(rval)).lower()
+                rval_s = 'true' if to_dsl_bool(rval, rname, False) else 'false'
                 vis_parts.append(f'{indent}\t\t<xr:Value name="{html_escape(rname, quote=True)}">{rval_s}</xr:Value>')
         vis_block = "\r\n".join(vis_parts)
         esc_form = html_escape(form_ref, quote=True)
@@ -1293,15 +1329,22 @@ def main():
             print(f"Unknown template '{tmpl}'. Allowed: {', '.join(allowed_templates)}", file=sys.stderr)
             sys.exit(1)
 
-        left_items = get_field(layout, ["left", "LeftColumn"])
+        left_items = get_field(layout, ["left", "LeftColumn", "Column"])
         right_items = get_field(layout, ["right", "RightColumn"])
 
-        known = {"template", "WorkingAreaTemplate", "left", "LeftColumn", "right", "RightColumn"}
+        known = {"template", "WorkingAreaTemplate", "left", "LeftColumn", "Column", "right", "RightColumn"}
         for k in layout.keys():
             if k not in known:
                 print(f"Unknown key '{k}'. Allowed: template, left, right", file=sys.stderr)
                 sys.exit(1)
 
+        left_keys = [k for k in layout.keys() if k in ("left", "LeftColumn", "Column")]
+        if len(left_keys) > 1:
+            print(f"Keys {', '.join(left_keys)} all mean the first column - give one of them", file=sys.stderr)
+            sys.exit(1)
+        if "Column" in left_keys and tmpl != "OneColumn":
+            print(f"Key 'Column' is the single column of template 'OneColumn'; template '{tmpl}' takes 'left' and 'right'", file=sys.stderr)
+            sys.exit(1)
         if tmpl == "OneColumn" and right_items:
             print("Template 'OneColumn' cannot have items in 'right' column", file=sys.stderr)
             sys.exit(1)
@@ -1317,8 +1360,12 @@ def main():
             body = "\r\n".join(blocks)
             return f"\t<{tag}>\r\n{body}\r\n\t</{tag}>"
 
-        left_xml = build_column("LeftColumn", left_items)
-        right_xml = build_column("RightColumn", right_items)
+        # Одна колонка у платформы — <Column> без RightColumn; LeftColumn/RightColumn она отвергает
+        # («Текущее LeftColumn, ожидаемое Column», замер 8.3.24).
+        if tmpl == "OneColumn":
+            columns_xml = build_column("Column", left_items)
+        else:
+            columns_xml = build_column("LeftColumn", left_items) + "\r\n" + build_column("RightColumn", right_items)
 
         hp_xml = (
             '<?xml version="1.0" encoding="UTF-8"?>\r\n'
@@ -1327,8 +1374,7 @@ def main():
             'xmlns:xs="http://www.w3.org/2001/XMLSchema" '
             f'xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" version="{format_version}">\r\n'
             f'\t<WorkingAreaTemplate>{tmpl}</WorkingAreaTemplate>\r\n'
-            f'{left_xml}\r\n'
-            f'{right_xml}\r\n'
+            f'{columns_xml}\r\n'
             '</HomePageWorkArea>'
         )
 
@@ -1388,11 +1434,16 @@ def main():
 
     # --- Auto-validate ---
     if not args.NoValidate:
-        validate_script = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", "cf-validate", "scripts", "cf-validate.py"))
+        # патч ядра (07.12.2026): корень расширения проверяет cfe-validate — cf-validate на нём отвечает «Wrong validator»
+        _dc_ext = any(isinstance(p.tag, str) and etree.QName(p.tag).localname == "ConfigurationExtensionPurpose"
+                      for p in tree.getroot().iter())
+        _dc_skill = "cfe-validate" if _dc_ext else "cf-validate"
+        validate_script = os.path.normpath(os.path.join(os.path.dirname(__file__), "..", "..", _dc_skill, "scripts", _dc_skill + ".py"))
         if os.path.isfile(validate_script):
             print()
-            print("--- Running cf-validate ---")
-            _validate_rc = subprocess.run([sys.executable, validate_script, "-ConfigPath", resolved_path]).returncode   # патч ядра: код проверки — наружу
+            print("--- Running %s ---" % _dc_skill)
+            _dc_args = ["-ExtensionPath", os.path.dirname(resolved_path)] if _dc_ext else ["-ConfigPath", resolved_path]
+            _validate_rc = subprocess.run([sys.executable, validate_script] + _dc_args).returncode   # патч ядра: код проверки — наружу
 
     # --- Summary ---
     print()

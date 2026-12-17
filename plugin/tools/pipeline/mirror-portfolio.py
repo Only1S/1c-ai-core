@@ -1,18 +1,9 @@
-r"""mirror-portfolio.py — зеркало портфеля доработок в GitHub Issues закрытого репозитория (п.3.6 волны 3).
+r"""Зеркало портфеля доработок в GitHub Issues закрытого репозитория: наружу только название, стадия и путь карточки.
+Коды: 0 — зеркало совпало с портфелем; 1 — команда gh упала; 2 — репозиторий открытый, недоступен или нет портфеля.
 
-Людям вне сессии видно, что в работе и на какой стадии. Наружу уходят только название, стадия и путь карточки:
-тексты ТЗ, «Следующий шаг» и код не уходят. Источник — gen-portfolio.py --json.
-
-Запуск:
     python mirror-portfolio.py --repo <владелец/имя> [--root <проект>] [--dry-run] [--gh <программа gh>]
-        --repo     закрытый репозиторий зеркала; открытый — отказ
-        --root     корень проекта (иначе CLAUDE_PROJECT_DIR, иначе текущая папка)
-        --dry-run  только показать действия
-
-Карточке — одно issue с меткой «доработка» и меткой стадии. Стадия сменилась — метки переставляются; стадия «готово»
-и карточка без файла — issue закрывается, дубль карточки — тоже. Повторный запуск без перемен ничего не делает.
-Код выхода: 0 — зеркало совпало с портфелем; 1 — команда gh упала; 2 — репозиторий открытый, недоступен или нет портфеля.
 """
+
 import argparse
 import json
 import os
@@ -51,7 +42,7 @@ def plan(cards, issues):
         if kept is None or (is_open(issue) and not is_open(kept)):
             by_rel[m.group(1)] = issue
         elif is_open(issue):
-            twins.append(issue)   # новое issue попадает в список с задержкой: второй запуск подряд заводит дубль
+            twins.append(issue)  # новое issue попадает в список с задержкой: второй запуск подряд заводит дубль
     actions = []
     seen = set()
     for card in cards:
@@ -65,7 +56,13 @@ def plan(cards, issues):
             continue
         old = [x['name'] for x in issue.get('labels', []) if x['name'].startswith(STAGE_PREFIX)]
         if issue.get('title') != card['title'] or old != [label]:
-            actions.append(('edit', issue['number'], {'title': card['title'], 'add': label, 'remove': [x for x in old if x != label]}))
+            actions.append(
+                (
+                    'edit',
+                    issue['number'],
+                    {'title': card['title'], 'add': label, 'remove': [x for x in old if x != label]},
+                )
+            )
         state = (issue.get('state') or '').upper()
         if done and state == 'OPEN':
             actions.append(('close', issue['number'], {}))
@@ -82,9 +79,24 @@ def argv_of(gh, repo, action):
     """Команды gh одного действия: метка стадии заводится заранее (--force не падает на существующей)."""
     what, number, data = action
     if what == 'create':
-        return [[gh, 'label', 'create', data['label'], '-R', repo, '--force'],
-                [gh, 'issue', 'create', '-R', repo, '--title', data['title'], '--body', data['body'],
-                 '--label', BASE_LABEL, '--label', data['label']]]
+        return [
+            [gh, 'label', 'create', data['label'], '-R', repo, '--force'],
+            [
+                gh,
+                'issue',
+                'create',
+                '-R',
+                repo,
+                '--title',
+                data['title'],
+                '--body',
+                data['body'],
+                '--label',
+                BASE_LABEL,
+                '--label',
+                data['label'],
+            ],
+        ]
     if what == 'edit':
         cmd = [gh, 'issue', 'edit', str(number), '-R', repo, '--title', data['title'], '--add-label', data['add']]
         for old in data['remove']:
@@ -126,8 +138,23 @@ def main():
     if not portfolio.get('docs'):
         print('в проекте нет docs-project: зеркалить нечего', file=sys.stderr)
         return 2
-    issues, err = gh_json([args.gh, 'issue', 'list', '-R', args.repo, '--label', BASE_LABEL, '--state', 'all',
-                           '--limit', '1000', '--json', 'number,title,state,labels,body'])
+    issues, err = gh_json(
+        [
+            args.gh,
+            'issue',
+            'list',
+            '-R',
+            args.repo,
+            '--label',
+            BASE_LABEL,
+            '--state',
+            'all',
+            '--limit',
+            '1000',
+            '--json',
+            'number,title,state,labels,body',
+        ]
+    )
     if issues is None:
         print('список issue не получен: %s' % err, file=sys.stderr)
         return 2
@@ -141,14 +168,21 @@ def main():
     if args.dry_run:
         print('(пробный запуск: ничего не изменено)')
         return 0
-    if subprocess.run([args.gh, 'label', 'create', BASE_LABEL, '-R', args.repo, '--force'], capture_output=True).returncode != 0:
+    if (
+        subprocess.run(
+            [args.gh, 'label', 'create', BASE_LABEL, '-R', args.repo, '--force'], capture_output=True
+        ).returncode
+        != 0
+    ):
         print('метка %s не создана' % BASE_LABEL, file=sys.stderr)
         return 1
     for action in actions:
         for cmd in argv_of(args.gh, args.repo, action):
             r = subprocess.run(cmd, capture_output=True)
             if r.returncode != 0:
-                print('сбой: %s: %s' % (' '.join(cmd[1:4]), r.stderr.decode('utf-8', 'replace').strip()), file=sys.stderr)
+                print(
+                    'сбой: %s: %s' % (' '.join(cmd[1:4]), r.stderr.decode('utf-8', 'replace').strip()), file=sys.stderr
+                )
                 return 1
     return 0
 

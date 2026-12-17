@@ -1,22 +1,9 @@
-"""project-check.py — проверка проекта 1С средствами плагина ones-core: только чтение, без платформы 1С и без сети.
+"""Проверка проекта 1С без платформы и сети: изменённые .bsl, проектные доки, секреты, запреты команд, программы ядра.
+Только чтение (пишет лишь --report); выход 0, со --strict — 1 при FAIL. Зовёт мод «кнопка проверок» (команда /check).
 
-Зовёт мод «кнопка проверок» (plugin/hooks/project-check.tsx, команда /check) в фоне; годится и для запуска руками:
     python <плагин>/tools/checks/project-check.py [--project <папка>] [--report <файл>] [--json] [--strict]
-
-Что проверяет:
-  1. Изменённые модули .bsl (git: рабочее дерево и индекс против HEAD, новые файлы — целиком; служебные зоны guard-skills
-     мимо) — те же проверки, что хук validate-bsl.py после правки, по изменённым строкам: ошибки bsl-analyzer, смешение
-     алфавитов в именах, бюджет комментариев. Замечания анализатора вне изменённых строк — справкой, на вердикт не влияют.
-     Модулей больше MAX_BSL или кончилось время DEADLINE_S — остальные пропускаются с пометкой.
-  2. Изменённые проектные доки docs-project/**/*.md — линтер lint-project-docs.py (матрица, ADR, карточки, ссылки).
-  3. Подготовленное к коммиту (git add) — проверка секретов secret-scan.py; значение секрета в отчёт не попадает.
-  4. Запреты опасных команд в .claude/settings.json проекта против шаблона ядра (project-deny.json).
-  5. Программы инструментов ядра в папке данных плагина (bsl-analyzer, code-index и др.).
-Уровни: FAIL — ошибка (модуль, секрет, нечитаемые настройки), WARN — замечание, OK, SKIP — не применимо или нечем.
-Последняя строка текста — «Итог: …»; с --json за ней ещё строка JSON {"verdict","fail","warn","ok","skip","headline"} для мода.
-Пишет: только файл --report (тот же текст, UTF-8, LF). Хуки не взводит: гейт качества и журнал подсказок не трогаются.
-Коды выхода: 0 — без --strict всегда; со --strict 1, если есть FAIL.
 """
+
 import argparse
 import importlib.util
 import json
@@ -51,7 +38,9 @@ def load(name, *parts):
 
 def git(root, *args):
     try:
-        r = subprocess.run(['git', '--no-optional-locks', '-C', root, '-c', 'core.quotePath=false', *args], capture_output=True)
+        r = subprocess.run(
+            ['git', '--no-optional-locks', '-C', root, '-c', 'core.quotePath=false', *args], capture_output=True
+        )
     except OSError:
         return 127, ''
     return r.returncode, r.stdout.decode('utf-8', 'replace')
@@ -70,7 +59,7 @@ def changed_files(root):
             continue
         st, path = entry[:2], entry[3:]
         if 'R' in st or 'C' in st:
-            i += 1   # в -z за новым именем идёт прежнее
+            i += 1  # в -z за новым именем идёт прежнее
         if 'D' in st:
             continue
         res.append((path.replace('\\', '/'), st == '??'))
@@ -101,8 +90,12 @@ def hook_input(lines, removed=()):
     """Вход validate-bsl.py, как после правки: строки изменений — кусками structuredPatch, новый файл — create."""
     if lines is None:
         return {'tool_response': {'type': 'create'}}
-    return {'tool_response': {'structuredPatch': [{'newStart': n, 'lines': ['+']} for n in sorted(lines)] +
-                              [{'newStart': 1, 'lines': list(removed)}]}}
+    return {
+        'tool_response': {
+            'structuredPatch': [{'newStart': n, 'lines': ['+']} for n in sorted(lines)]
+            + [{'newStart': 1, 'lines': list(removed)}]
+        }
+    }
 
 
 class Report:
@@ -138,17 +131,26 @@ def check_bsl(root, files, rep, vb, exempt):
     exe = vb.analyzer_path(root)
     have = os.path.isfile(exe)
     if not have:
-        rep.add('WARN', 'модули .bsl', 'bsl-analyzer не установлен — синтаксис не проверен (/ones-core:setup ставит программы)')
+        rep.add(
+            'WARN',
+            'модули .bsl',
+            'bsl-analyzer не установлен — синтаксис не проверен (/ones-core:setup ставит программы)',
+        )
     deadline = time.time() + DEADLINE_S
     clean, old_total = 0, 0
     for k, (rel, untracked) in enumerate(bsl):
         if k >= MAX_BSL or time.time() > deadline:
-            rep.add('SKIP', 'модули .bsl', 'не проверены %d из %d модулей: лимит %d модулей или %d с' % (len(bsl) - k, len(bsl), MAX_BSL, DEADLINE_S))
+            rep.add(
+                'SKIP',
+                'модули .bsl',
+                'не проверены %d из %d модулей: лимит %d модулей или %d с'
+                % (len(bsl) - k, len(bsl), MAX_BSL, DEADLINE_S),
+            )
             break
         f = os.path.join(root, rel)
         mine = added_lines(root, rel, untracked)
         if mine is not None and not mine:
-            continue   # только удалённые строки — нечего судить
+            continue  # только удалённые строки — нечего судить
         ours = (lambda n: True) if mine is None else (lambda n: n in mine)
         found = []
         if have:
@@ -159,7 +161,10 @@ def check_bsl(root, files, rep, vb, exempt):
                 new = [e for e in errs if ours(vb.error_line(e))]
                 old_total += len(errs) - len(new)
                 if new:
-                    found.append('bsl-analyzer: %d ошибок (%s)' % (len(new), ', '.join(dict.fromkeys(str(e.get('ruleId')) for e in new))))
+                    found.append(
+                        'bsl-analyzer: %d ошибок (%s)'
+                        % (len(new), ', '.join(dict.fromkeys(str(e.get('ruleId')) for e in new)))
+                    )
         mix = [name for line, name in vb.mixed_identifiers(f) if ours(line)]
         if mix:
             found.append('смешение алфавитов в именах (%d): %s' % (len(mix), ', '.join(mix[:3])))
@@ -171,8 +176,12 @@ def check_bsl(root, files, rep, vb, exempt):
         else:
             clean += 1
     if clean:
-        rep.add('OK', 'модули .bsl', 'чисто в изменённых строках: %d из %d' % (clean, len(bsl)) +
-                ('; прежних ошибок анализатора вне изменений — %d (справкой)' % old_total if old_total else ''))
+        rep.add(
+            'OK',
+            'модули .bsl',
+            'чисто в изменённых строках: %d из %d' % (clean, len(bsl))
+            + ('; прежних ошибок анализатора вне изменений — %d (справкой)' % old_total if old_total else ''),
+        )
     for note in getattr(vb, 'SYSTEM', []) or []:
         rep.add('WARN', 'модули .bsl', note)
 
@@ -213,8 +222,13 @@ def check_secrets(root, rep):
         rep.add('WARN', 'секреты', 'нет tools/git/secret-scan.py плагина — подготовленное не проверено')
         return
     try:
-        r = subprocess.run([sys.executable, '-I', scan], cwd=root, capture_output=True, timeout=120,
-                           env=dict(os.environ, PYTHONIOENCODING='utf-8'))
+        r = subprocess.run(
+            [sys.executable, '-I', scan],
+            cwd=root,
+            capture_output=True,
+            timeout=120,
+            env=dict(os.environ, PYTHONIOENCODING='utf-8'),
+        )
         out = (r.stdout + r.stderr).decode('utf-8', 'replace')
     except (OSError, subprocess.TimeoutExpired) as e:
         rep.add('WARN', 'секреты', 'проверка секретов не отработала: %s' % e)
@@ -241,7 +255,11 @@ def check_deny(root, rep):
         rep.add('FAIL', 'запреты проекта', '.claude/settings.json не разбирается: %s' % e)
         return
     if added or retired:
-        rep.add('WARN', 'запреты проекта', 'отстают от шаблона ядра: недостаёт %d, снятых %d — /ones-core:setup допишет' % (len(added), len(retired)))
+        rep.add(
+            'WARN',
+            'запреты проекта',
+            'отстают от шаблона ядра: недостаёт %d, снятых %d — /ones-core:setup допишет' % (len(added), len(retired)),
+        )
     else:
         rep.add('OK', 'запреты проекта', 'совпадают с шаблоном ядра')
 
@@ -251,8 +269,14 @@ def check_tools(rep, vb):
     if it is None:
         rep.add('WARN', 'программы ядра', 'нет tools/setup/install-tools.py плагина — не сверены')
         return
-    data = vb.plugin_data() if vb is not None else (os.environ.get('CLAUDE_PLUGIN_DATA') or
-                                                    os.path.join(os.path.expanduser('~'), '.claude', 'plugins', 'data', 'ones-core-ones-core'))
+    data = (
+        vb.plugin_data()
+        if vb is not None
+        else (
+            os.environ.get('CLAUDE_PLUGIN_DATA')
+            or os.path.join(os.path.expanduser('~'), '.claude', 'plugins', 'data', 'ones-core-ones-core')
+        )
+    )
     dest = os.path.join(data, 'bin')
     try:
         with open(it.MANIFEST, encoding='utf-8') as fh:
@@ -294,7 +318,10 @@ def main():
 
     lines = ['== Проверка проекта: %s ==' % root]
     order = {lv: i for i, lv in enumerate(LEVELS)}
-    lines += ['[%s] %s: %s' % (' OK ' if lv == 'OK' else lv, check, text) for lv, check, text in sorted(rep.rows, key=lambda r: order[r[0]])]
+    lines += [
+        '[%s] %s: %s' % (' OK ' if lv == 'OK' else lv, check, text)
+        for lv, check, text in sorted(rep.rows, key=lambda r: order[r[0]])
+    ]
     lines.append('Итог: ошибок %d, замечаний %d, чисто %d, пропущено %d' % tuple(rep.count(lv) for lv in LEVELS))
     text = '\n'.join(lines) + '\n'
     if a.report:
@@ -306,9 +333,20 @@ def main():
             text += 'отчёт не записан (%s): %s\n' % (a.report, e)
     sys.stdout.write(text)
     if a.json:
-        sys.stdout.write(json.dumps({'verdict': rep.verdict(), 'fail': rep.count('FAIL'), 'warn': rep.count('WARN'),
-                                     'ok': rep.count('OK'), 'skip': rep.count('SKIP'), 'headline': rep.headline()},
-                                    ensure_ascii=False) + '\n')
+        sys.stdout.write(
+            json.dumps(
+                {
+                    'verdict': rep.verdict(),
+                    'fail': rep.count('FAIL'),
+                    'warn': rep.count('WARN'),
+                    'ok': rep.count('OK'),
+                    'skip': rep.count('SKIP'),
+                    'headline': rep.headline(),
+                },
+                ensure_ascii=False,
+            )
+            + '\n'
+        )
     return 1 if a.strict and rep.count('FAIL') else 0
 
 
