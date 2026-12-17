@@ -1,4 +1,5 @@
-"""PreToolUse: файл 1С правится скиллом, а не руками; самозащита настроек и файлов доверия; барьер источника скиллов и MCP.
+"""PreToolUse: файл 1С правится скиллом, а не руками; первая правка формы в сеансе — после макета; самозащита настроек и
+файлов доверия; барьер источника скиллов и MCP.
 
 Судится результат правки, а не её текст; служебные зоны не проверяются; внутренняя ошибка — пропуск с пометкой DEGRADED.
 """
@@ -575,6 +576,83 @@ def check_ask(data):
         sys.stdout.flush()
 
 
+# \u041c\u0430\u043a\u0435\u0442 \u0434\u043e \u043f\u0440\u0430\u0432\u043a\u0438 \u0444\u043e\u0440\u043c\u044b (forms-skills-and-visual-check \u043f.7): \u043f\u0435\u0440\u0432\u0430\u044f \u043f\u0440\u0430\u0432\u043a\u0430 \u0444\u043e\u0440\u043c\u044b \u0432 \u0441\u0435\u0430\u043d\u0441\u0435 \u2014 \u043e\u0442\u043a\u0430\u0437 \u0441 \u043d\u0430\u043f\u043e\u043c\u0438\u043d\u0430\u043d\u0438\u0435\u043c, \u043f\u043e\u0432\u0442\u043e\u0440 \u043f\u0440\u043e\u0445\u043e\u0434\u0438\u0442
+FORM_SKILLS = 'form-add|form-compile|form-edit|skd-compile|skd-edit|mxl-compile'
+FORM_SCRIPT = re.compile(
+    r'\b(?:python3?|py|pwsh|powershell)(?:\.exe)?\b[^|;&\n]*?[\\/](?:%s)[\\/]scripts[\\/][\w.-]+\.(?:py|ps1)\b'
+    % FORM_SKILLS,
+    re.I,
+)
+FRM_WRITE = re.compile(r'\bfrm_json\.py["\']?\s+(?:edit|new|generate|add-field|encode)\b(?![^|;&\n]*--dry-run)', re.I)
+FORM_FILE = re.compile(
+    r'(?:^|/)(?:form\.form|form\.xml|form\.frm|datacompositionschema\.xml)$|\.(?:dcs|mxl)$|/ext/(?:form\.bin|template\.xml)$'
+)
+EDT_WRITE = re.compile(r'__(?:create_metadata|modify_metadata|delete_metadata|rename_metadata_object)$')
+FORM_FQN = re.compile(r'\.(?:Forms?|\u0424\u043e\u0440\u043c[\u0430\u044b])\b')
+MOCKUP_STATE = os.path.join('logs', 'form-mockup.json')
+MOCKUP_SESSIONS = 200
+
+
+def form_change(data):
+    """\u0427\u0435\u043c \u0432\u044b\u0437\u043e\u0432 \u043c\u0435\u043d\u044f\u0435\u0442 \u0432\u0438\u0434\u0438\u043c\u0443\u044e \u0447\u0430\u0441\u0442\u044c \u0444\u043e\u0440\u043c\u044b \u0438\u043b\u0438 \u043e\u0442\u0447\u0451\u0442\u0430; \u043d\u0435 \u043f\u0440\u0430\u0432\u043a\u0430 \u0444\u043e\u0440\u043c\u044b \u2014 None."""
+    tool = str(data.get('tool_name') or '')
+    ti = data.get('tool_input') or {}
+    if tool == 'Skill':
+        name = str(ti.get('skill') or ti.get('command') or '').strip().lstrip('/').split(':')[-1].lower()
+        return '\u0441\u043a\u0438\u043b\u043b ' + name if re.fullmatch(FORM_SKILLS, name) else None
+    if tool in ('Bash', 'PowerShell'):
+        cmd = str(ti.get('command') or '')
+        hit = FORM_SCRIPT.search(cmd) or FRM_WRITE.search(cmd)
+        return '\u043a\u043e\u043c\u0430\u043d\u0434\u0430 \u00ab%s\u00bb' % hit.group(0)[:120] if hit else None
+    if tool.startswith('mcp__'):
+        if tool.endswith('__generate_form'):
+            return tool
+        if 'edt' in tool.lower() and EDT_WRITE.search(tool) and FORM_FQN.search(json.dumps(ti, ensure_ascii=False)):
+            return tool
+        return None
+    path = str(ti.get('file_path') or '')
+    norm = path.replace('\\', '/').lower()
+    return '\u0444\u0430\u0439\u043b ' + path if FORM_FILE.search(norm) and not exempt(norm, data) else None
+
+
+def check_mockup(data):
+    """\u041f\u0435\u0440\u0432\u0430\u044f \u0432 \u0441\u0435\u0430\u043d\u0441\u0435 \u043f\u0440\u0430\u0432\u043a\u0430 \u0444\u043e\u0440\u043c\u044b \u2014 \u043e\u0442\u043a\u0430\u0437 \u00ab\u0441\u043d\u0430\u0447\u0430\u043b\u0430 \u043c\u0430\u043a\u0435\u0442\u00bb; \u0441\u0435\u0430\u043d\u0441 \u0437\u0430\u043f\u043e\u043c\u0438\u043d\u0430\u0435\u0442\u0441\u044f \u0432 logs/form-mockup.json, \u043f\u043e\u0432\u0442\u043e\u0440 \u043f\u0440\u043e\u0445\u043e\u0434\u0438\u0442."""
+    what, sid = form_change(data), str(data.get('session_id') or '')
+    if not what or not sid:
+        return
+    path = os.path.join(os.environ.get('CLAUDE_PROJECT_DIR') or str(data.get('cwd') or '') or os.getcwd(), MOCKUP_STATE)
+    try:
+        with open(path, encoding='utf-8') as f:
+            seen = json.load(f)
+    except (OSError, ValueError):
+        seen = {}
+    seen = seen if isinstance(seen, dict) else {}
+    if sid in seen:
+        return
+    seen[sid] = int(time.time())
+    tmp = '%s.%d.tmp' % (path, os.getpid())
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(dict(list(seen.items())[-MOCKUP_SESSIONS:]), f)
+        os.replace(tmp, path)
+    except OSError:
+        # \u0441\u0435\u0430\u043d\u0441 \u043d\u0435 \u0437\u0430\u043f\u043e\u043c\u043d\u0438\u0442\u044c \u2014 \u043e\u0442\u043a\u0430\u0437 \u043f\u043e\u0432\u0442\u043e\u0440\u044f\u043b\u0441\u044f \u0431\u044b \u043d\u0430 \u043a\u0430\u0436\u0434\u043e\u0439 \u043f\u0440\u0430\u0432\u043a\u0435
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return
+    deny(
+        'forms-skills-and-visual-check \u043f.7: \u0432\u0441\u0451 \u0432\u0438\u0434\u0438\u043c\u043e\u0435 \u043d\u0430 \u0444\u043e\u0440\u043c\u0435 \u2014 \u0441\u043d\u0430\u0447\u0430\u043b\u0430 \u043c\u0430\u043a\u0435\u0442, \u043a\u043e\u0434 \u043f\u043e\u0441\u043b\u0435 \u0441\u043e\u0433\u043b\u0430\u0441\u043e\u0432\u0430\u043d\u0438\u044f \u0441 \u0432\u043b\u0430\u0434\u0435\u043b\u044c\u0446\u0435\u043c. '
+        '\u041f\u0440\u0430\u0432\u043a\u0430: %s. \u041f\u043e\u043a\u0430\u0436\u0438 \u0432\u043b\u0430\u0434\u0435\u043b\u044c\u0446\u0443 \u043c\u0430\u043a\u0435\u0442 \u044d\u0442\u043e\u0439 \u043f\u0440\u0430\u0432\u043a\u0438: \u0442\u0435\u043a\u0441\u0442\u043e\u0432\u044b\u0439 \u044d\u0441\u043a\u0438\u0437 \u0444\u043e\u0440\u043c\u044b \u043f\u043e \u043d\u043e\u0442\u0430\u0446\u0438\u0438 managed-forms-guide (\u0440\u0430\u0437\u0434\u0435\u043b '
+        '\u00ab\u042d\u0441\u043a\u0438\u0437 \u0444\u043e\u0440\u043c\u044b \u0432 \u043e\u0442\u0432\u0435\u0442\u0435\u00bb) \u043f\u043e \u0444\u0430\u043a\u0442\u0430\u043c \u0438\u0437 form-info, form-ordinary render, edt-mcp \u0438\u043b\u0438 mxl-info; \u0434\u043b\u044f \u043e\u0442\u0447\u0451\u0442\u0430 \u2014 \u0444\u043e\u0440\u043c\u0430 \u0441 '
+        '\u043d\u0430\u0441\u0442\u0440\u043e\u0439\u043a\u0430\u043c\u0438 \u0438 \u0448\u0430\u043f\u043a\u0430 \u0440\u0435\u0437\u0443\u043b\u044c\u0442\u0430\u0442\u0430; \u0441\u043f\u043e\u0441\u043e\u0431\u043e\u0432 \u043d\u0435\u0441\u043a\u043e\u043b\u044c\u043a\u043e \u2014 2\u20133 \u0432\u0430\u0440\u0438\u0430\u043d\u0442\u0430 \u043e\u043a\u043d\u043e\u043c \u0432\u0430\u0440\u0438\u0430\u043d\u0442\u043e\u0432. \u0414\u043e\u0436\u0434\u0438\u0441\u044c \u0432\u044b\u0431\u043e\u0440\u0430 \u0432\u043b\u0430\u0434\u0435\u043b\u044c\u0446\u0430. '
+        '\u041c\u0430\u043a\u0435\u0442 \u0443\u0436\u0435 \u043f\u043e\u043a\u0430\u0437\u0430\u043d \u0438 \u0441\u043e\u0433\u043b\u0430\u0441\u043e\u0432\u0430\u043d \u0438\u043b\u0438 \u0432\u043b\u0430\u0434\u0435\u043b\u0435\u0446 \u0441\u043a\u0430\u0437\u0430\u043b \u00ab\u0431\u0435\u0437 \u043c\u0430\u043a\u0435\u0442\u0430\u00bb \u2014 \u043f\u043e\u0432\u0442\u043e\u0440\u0438 \u044d\u0442\u043e\u0442 \u0432\u044b\u0437\u043e\u0432: \u0431\u0430\u0440\u044c\u0435\u0440 \u0441\u0440\u0430\u0431\u0430\u0442\u044b\u0432\u0430\u0435\u0442 \u043e\u0434\u0438\u043d \u0440\u0430\u0437 '
+        '\u0437\u0430 \u0441\u0435\u0430\u043d\u0441.' % what
+    )
+
+
 def main():
     raw = sys.stdin.buffer.read().decode('utf-8', 'replace').lstrip('\ufeff')
     if not raw.strip():
@@ -583,12 +661,17 @@ def main():
     tool = str(data.get('tool_name') or '')
     if tool == 'Skill':
         check_skill(data.get('tool_input') or {}, str(data.get('cwd') or ''))
+        check_mockup(data)
         return
     if tool == 'AskUserQuestion':
         check_ask(data)
         return
     if tool.startswith('mcp__'):
         check_mcp(tool)
+        check_mockup(data)
+        return
+    if tool in ('Bash', 'PowerShell'):
+        check_mockup(data)
         return
     path = str((data.get('tool_input') or {}).get('file_path') or '')
     if not path.strip():
@@ -786,6 +869,7 @@ def main():
                     )
         return
 
+    check_mockup(data)
     if exempt(norm, data):
         return
     file = norm.split('/')[-1]

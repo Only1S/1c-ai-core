@@ -107,6 +107,17 @@
         ]
       },
       {
+        "matcher": "^(Bash|PowerShell)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"${CLAUDE_PLUGIN_ROOT}/hooks/guard-skills.py\"",
+            "timeout": 10,
+            "statusMessage": "проверка: правка формы — после макета"
+          }
+        ]
+      },
+      {
         "matcher": "^mcp__.*[Tt][Oo][Oo][Ll][Kk][Ii][Tt]",
         "hooks": [
           {

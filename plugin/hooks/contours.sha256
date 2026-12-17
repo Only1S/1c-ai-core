@@ -7,8 +7,8 @@ enrich-code-facts.py|a25820e7c6e76c799c83f07a4427befb60497224c0cd020083df9738658
 failure-streak.py|0b80174c7a0ac1e8304bd2650b42904c801f63006e3eb21734f9ca1f98dc158d|PostToolUseFailure: серия сбоев инструментов — с 3 подряд подсказка сменить подход, с 5 — остановиться и спросить владельца.
 guard-destructive.py|0415a6e0c2d9bfbee5039e905fb13d2c4b81260bf9fb673951ba5fe9591fbf11|PreToolUse: барьер до выполнения — отказывает разрушительным и опасным командам Bash, PowerShell и ssh-mcp.
 guard-personal-data.py|1c916b93ba5cf8c9d184948dea75b836557280192b1973c46ce0a3c861780479|PreToolUse на инструментах 1c-toolkit: данные базы 1С — только с базы с отметкой pd none или masked (personal-data-masked-from-1c).
-guard-skills.py|30b3f382a5e2eb8e5d3222f07ad6dbc3a7c52a504a80256f6065ad258ea5811b|PreToolUse: файл 1С правится скиллом, а не руками; самозащита настроек и файлов доверия; барьер источника скиллов и MCP.
-hooks.json|26b37eb91d192ccd336b7faed0d89e535edc0589115275577aecca2f89abc00e|{
+guard-skills.py|44c5a0244ba3d32b7cb5b91d56e6b5e5027079dae037609b35a5ec101ed0775f|PreToolUse: файл 1С правится скиллом, а не руками; первая правка формы в сеансе — после макета; самозащита настроек и
+hooks.json|fc6515b20fafba3ccfc1094da775da189fb5004044cbc169440f13e6fc9c04fd|{
 inbound-filter.py|11c4d278fa0803d3f013bca9756fbc71973d87b3210adebea1c7ac853fe7ce69|Мод «чистка входящих», половина на Python: результат инструмента до модели — маска ПДн и пометка подложенных инструкций.
 inbound-filter.ts|3a7bff306eaf5f1a7d37a5c05408dd27049d7a980c2da094daa9b27e5f8637d3|// Мод «чистка входящих»: результат инструмента до модели — маска ПДн и пометка подложенных инструкций
 lint-project-docs.py|c8b54843c7a2f3bef51c0ea8490f1016802b955a3bd42c78ab2408375d2cae76|PostToolUse Write/Edit файла .md: механические части правил о проектных доках — подсказка модели, не блокирует.
