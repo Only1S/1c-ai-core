@@ -26,5 +26,5 @@ status-band.tsx|07d53a3a28e2dcde7456fea79c6a6ccfa5e4d20aca315640e9b6aaf9c2156686
 stop-guard.py|699f1cad1a443d2cd5ec882ae31ee28f003fcf7832af3a850c93932d10976007|Stop и SubagentStop: блокирующий гейт для правки 1С без проверок и напоминания конца хода (systemMessage).
 subagent-gate.py|3cb91ba601e9c7985609782dddb83ab6f06d918fb1468c606b06e114cfd02566|Гейт помощников: правило «только через инструменты» субагенту и барьер согласия на помощников, расписание и другие сессии.
 support-guard.py|2925c38111ae8185d58003ad3898a11c79d959d39f96975f199e4fd61b999e77|PreToolUse на Edit/Write/MultiEdit: не дать вручную править объект типовой конфигурации на поддержке поставщика.
-tools-gate.md|2fbe42eed147b07ee808b994f46ea4699913158562fac8c200b6cdbc2a79750f|⚙ work-through-tools (правило docs/tools/work-through-tools.md): представление и инструменты — по карте docs/tools/task-recipes.md §0. Фа...
+tools-gate.md|5eecbc037bb6e053fed5a058a801ec8850489b8e5c1a0b6603561c20c3b0e797|⚙ work-through-tools (правило docs/tools/work-through-tools.md): представление и инструменты — по карте docs/tools/task-recipes.md §0. Фа...
 validate-bsl.py|2a921f25abea13a854739ff7598f096f81bb40f065128bad4812bc9a43efcb0a|PostToolUse: автопроверка модуля 1С (.bsl) после правки — анализатор, языковой профиль, бюджет комментариев, гигиена, тесты YAXUnit.
