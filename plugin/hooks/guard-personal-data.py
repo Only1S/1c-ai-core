@@ -1,6 +1,7 @@
 """PreToolUse на инструментах 1c-toolkit: данные базы 1С — только с базы с отметкой pd none или masked (personal-data-masked-from-1c).
 
-Файлу состояния тулкита верить нельзя, поэтому база сверяется с живым процессом 1С на порту; любой сбой проверки — отказ.
+Файлу состояния тулкита верить нельзя, поэтому база сверяется с живым процессом 1С на порту; тулкит, поднятый руками, узнаётся по
+этому процессу и без записи; любой сбой проверки — отказ.
 """
 
 import json
@@ -146,15 +147,42 @@ def expand_env_refs(p):
     return re.sub(r'%([A-Za-z_][\w()]*)%', lambda mm: os.environ.get(mm.group(1), mm.group(0)), p)
 
 
+def ibname_connect(line):
+    """Строка соединения базы из списка баз пользователя (ibases.v8i) по ключу /IBName; ключа или базы в списке нет — ''."""
+    mm = re.search(r'/IBName\s*(?:"([^"]+)"|(\S+))', line, re.I)
+    if not mm:
+        return ''
+    name = (mm.group(1) or mm.group(2)).strip()
+    try:
+        with open(
+            os.path.join(os.environ.get('APPDATA') or '', '1C', '1CEStart', 'ibases.v8i'), encoding='utf-8-sig'
+        ) as f:
+            rows = f.read().splitlines()
+    except OSError:
+        return ''
+    section = None
+    for row in rows:
+        row = row.strip()
+        if row.startswith('[') and row.endswith(']'):
+            section = row[1:-1].strip()
+        elif section == name and row.lower().startswith('connect='):
+            return row[len('connect=') :]
+    return ''
+
+
 def names_base(line, db):
-    """Командная строка запущена на этой базе: файловая — её путь (%ИМЯ% раскрыт), серверная — сервер (с портом или без) и имя базы."""
+    """Командная строка запущена на этой базе: /S сервер\\база, /F путь, строка соединения Srvr/Ref/File (/IBConnectionString, /IBName)."""
+    line = (line + ' ' + ibname_connect(line)).replace('\\"', '"')  # кавычка внутри значения — \" или ""
     flat = re.sub(r'/{2,}', '/', line.replace('\\', '/').replace('"', ' ').replace("'", ' ')).lower()
     if str(db.get('type') or '').lower() == 'server':
         srv, ref = str(db.get('server') or '').lower(), str(db.get('ref') or '').lower()
-        return (
-            bool(srv and ref)
-            and re.search(re.escape(srv) + r'(?::\d+)?/' + re.escape(ref) + r'(?:\s|$)', flat) is not None
+        if not (srv and ref):
+            return False
+        slash = re.search(re.escape(srv) + r'(?::\d+)?/' + re.escape(ref) + r'(?:\s|$)', flat)
+        conn = re.search(r'srvr=\s*' + re.escape(srv) + r'(?::\d+)?\s*;', flat) and re.search(
+            r'ref=\s*' + re.escape(ref) + r'\s*(?:;|\s|$)', flat
         )
+        return bool(slash or conn)
     path = re.sub(r'/{2,}', '/', expand_env_refs(str(db.get('path') or '')).replace('\\', '/')).rstrip('/').lower()
     return bool(path) and re.search(re.escape(path) + r'/?(?:\s|$)', flat) is not None
 
@@ -166,6 +194,23 @@ def base_on_port(port, pid, db):
     if line is None or re.search(r'1cv8', line, re.I) is None:
         line = process_cmdline(pid)
     return line is not None and names_base(line, db)
+
+
+def live_base(port):
+    """База реестра проекта, на которой работает процесс 1С, слушающий порт: (база, реестр); не 1С, баз ноль или больше одной — None."""
+    root = os.environ.get('CLAUDE_PROJECT_DIR') or ''
+    owner = port_owner(port) if root else None
+    line = process_cmdline(owner) if owner else None
+    if line is None or re.search(r'1cv8', line, re.I) is None:
+        return None
+    reg = os.path.join(root, '.v8-project.json')
+    try:
+        dbs = load(reg).get('databases') or []
+    except (OSError, ValueError, AttributeError):
+        return None
+    dbs = [dbs] if isinstance(dbs, dict) else dbs
+    hits = [d for d in dbs if isinstance(d, dict) and names_base(line, d)]
+    return (hits[0], reg) if len(hits) == 1 else None
 
 
 def pd_mark(db):
@@ -214,13 +259,20 @@ def check(tool):
             "(порт ONEC_TOOLKIT_PORT) или своим сервером в .mcp.json проекта с url http://127.0.0.1:<порт>/mcp."
             % (what, server, 'плагина ones-core' if plugin else 'проекта')
         )
+    # тулкит, поднятый руками, записи не оставляет: база — по живому процессу 1С на порту, запись — запасной путь
+    live = live_base(port)
+    if live:
+        db, reg = live
+        mark = pd_mark(db)
+        return None if mark is None else pd_refusal(what, str(db.get('id')), port, mark, reg)
     state = os.path.join(plugin_data(), 'state', '1c-toolkit-bases.json')
     try:
         rec = (load(state).get('ports') or {}).get(str(port))
         project, db_id = str(rec['project']), str(rec['db'])
     except (OSError, ValueError, AttributeError, KeyError, TypeError):
         return (
-            "%s, а на какой базе поднят тулкит на порту %d — неизвестно (нет записи в %s). Неизвестная база считается "
+            "%s, а на какой базе поднят тулкит на порту %d — неизвестно: процесс 1С на порту не называет ровно одну базу "
+            "реестра проекта, а записи в %s нет. Неизвестная база считается "
             "базой с настоящими ПДн — отказ (п.3 и п.5 правила). Что сделать: закрыть сеанс 1С с обработкой MCP_Toolkit "
             "(инструмент close_1c_session) и поднять тулкит заново командой /ones-core:toolkit [база] — скрипт запишет, "
             "на какой базе он работает." % (what, port, state)
@@ -261,6 +313,11 @@ def check(tool):
             "запись подделана или устарела, на порту может быть база с настоящими ПДн — отказ (п.5 правила). Что сделать: "
             "поднять тулкит заново командой /ones-core:toolkit [база]." % (what, port, db_id)
         )
+    return pd_refusal(what, db_id, port, mark, reg)
+
+
+def pd_refusal(what, db_id, port, mark, reg):
+    """Отказ по отметке pd базы тулкита: настоящие ПДн или отметки нет."""
     return (
         "%s, а у базы '%s' (тулкит на порту %d) %s — значит, в ней настоящие ПДн (п.3 правила). Фильтра-маски ПДн ещё "
         "нет, поэтому данные такой базы не запрашиваются вовсе (п.5). Отметку ставит только владелец — это его решение о "

@@ -6,7 +6,7 @@ commit-rules.tsx|3900f295f513f6aaa4c3a7ac0ea0fa3fdb6c96003eee01b16e2ba4a70f95220
 enrich-code-facts.py|a25820e7c6e76c799c83f07a4427befb60497224c0cd020083df9738658ea6b7|PreToolUse на Grep: по чистому имени подмешать процедуры и функции из индекса кода (code-index), ничего не запрещая.
 failure-streak.py|0b80174c7a0ac1e8304bd2650b42904c801f63006e3eb21734f9ca1f98dc158d|PostToolUseFailure: серия сбоев инструментов — с 3 подряд подсказка сменить подход, с 5 — остановиться и спросить владельца.
 guard-destructive.py|0415a6e0c2d9bfbee5039e905fb13d2c4b81260bf9fb673951ba5fe9591fbf11|PreToolUse: барьер до выполнения — отказывает разрушительным и опасным командам Bash, PowerShell и ssh-mcp.
-guard-personal-data.py|1c916b93ba5cf8c9d184948dea75b836557280192b1973c46ce0a3c861780479|PreToolUse на инструментах 1c-toolkit: данные базы 1С — только с базы с отметкой pd none или masked (personal-data-masked-from-1c).
+guard-personal-data.py|f9cff7294b02a46db4d15cc867a4fee1d70e6edad96adee331791ac9fae06e60|PreToolUse на инструментах 1c-toolkit: данные базы 1С — только с базы с отметкой pd none или masked (personal-data-masked-from-1c).
 guard-skills.py|44c5a0244ba3d32b7cb5b91d56e6b5e5027079dae037609b35a5ec101ed0775f|PreToolUse: файл 1С правится скиллом, а не руками; первая правка формы в сеансе — после макета; самозащита настроек и
 hooks.json|fc6515b20fafba3ccfc1094da775da189fb5004044cbc169440f13e6fc9c04fd|{
 inbound-filter.py|11c4d278fa0803d3f013bca9756fbc71973d87b3210adebea1c7ac853fe7ce69|Мод «чистка входящих», половина на Python: результат инструмента до модели — маска ПДн и пометка подложенных инструкций.
